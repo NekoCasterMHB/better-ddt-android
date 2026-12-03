@@ -141,10 +141,51 @@ index efde9c2d..60ba8512 100644
      pub fn has_unload_handler(self) -> bool {
          self.clip_actions()
 diff --git a/web/packages/core/src/internal/player/inner.tsx b/web/packages/core/src/internal/player/inner.tsx
-index ceaf4749..073ea966 100644
+index ceaf4749..c42b1091 100644
 --- a/web/packages/core/src/internal/player/inner.tsx
 +++ b/web/packages/core/src/internal/player/inner.tsx
-@@ -1039,6 +1039,39 @@ export class InnerPlayer {
+@@ -44,6 +44,13 @@ declare global {
+         webkitExitFullscreen?: () => void;
+         webkitCancelFullScreen?: () => void;
+     }
++    interface Window {
++        /**
++         * BetterDDT: set while the native shell drives ticks, so Ruffle's own
++         * background worker must not tick the same instance a second time.
++         */
++        __ddtNativeTick?: boolean;
++    }
+     interface Element {
+         /**
+          * @ignore
+@@ -193,6 +200,13 @@ export class InnerPlayer {
+     // Set when the tab is hidden, cleared when it becomes visible again or the player is destroyed.
+     private backgroundWorker: Worker | null;
+ 
++    // BetterDDT: true while the native shell owns the tick loop and the normal
++    // requestAnimationFrame loop has been cancelled. Only in that state may
++    // ddtRestartLoop() schedule a new frame; restarting an already running loop
++    // would add another rAF callback chain (tick() schedules one per tick), so
++    // every stray resume call would multiply per-frame game work.
++    private ddtBackgroundTick = false;
++
+     metadata: MovieMetadata | null;
+     _readyState: ReadyState;
+ 
+@@ -502,6 +516,12 @@ export class InnerPlayer {
+      * Starts a background tick loop while the tab is hidden.
+      */
+     private startBackgroundTick(): void {
++        // BetterDDT: the native shell drives ticks itself while the WebView is
++        // paused (see ddt_tick_for_background); running this worker too would
++        // tick the same instance twice.
++        if (window.__ddtNativeTick) {
++            return;
++        }
+         const intervalMs = 1000 / (this.metadata?.frameRate || 24);
+ 
+         // intervalMs is always a number (dividing 1000 by anything yields a number
+@@ -1039,6 +1059,79 @@ export class InnerPlayer {
          return false;
      }
  
@@ -159,10 +200,50 @@ index ceaf4749..073ea966 100644
 +    }
 +
 +    /**
++     * BetterDDT: stop the normal rAF loop so the native shell can drive ticks
++     * with `ddtTickForBackground`. Cancels the pending frame, so tick() will no
++     * longer queue another one (tick() only schedules when not in background mode).
++     */
++    ddtEnableBackgroundTick(): void {
++        if (!this.instance || this.ddtBackgroundTick) {
++            return;
++        }
++        this.ddtBackgroundTick = true;
++        this.instance.enable_background_tick_mode();
++    }
++
++    /**
 +     * BetterDDT: advance the player from the native background ticker.
 +     */
 +    ddtTickForBackground(timestamp: number): void {
-+        this.instance?.tick_for_background(timestamp);
++        if (!this.instance) {
++            return;
++        }
++        // Misuse protection: ticking while still in rAF mode would queue one more
++        // animation frame per tick, and they all fire at once on resume.
++        this.ddtEnableBackgroundTick();
++        this.instance.tick_for_background(timestamp);
++    }
++
++    /**
++     * BetterDDT: leave background tick mode and restart the normal rAF loop.
++     *
++     * Always a hard reset: cancel whatever frame is pending, then schedule
++     * exactly one. Calling restart on a live loop would otherwise leave the
++     * existing chain running and add a second one, and every displayed frame
++     * would tick the game twice (growing with each switch / turn signal).
++     * Because the reset is idempotent it also repairs a loop the platform
++     * stopped on its own (PiP, WebView pause, hidden page).
++     */
++    ddtRestartLoop(): void {
++        if (!this.instance) {
++            return;
++        }
++        this.ddtBackgroundTick = false;
++        // Cancels the pending animation frame and switches tick() to "do not
++        // schedule" mode, so the next call starts from exactly one chain.
++        this.instance.enable_background_tick_mode();
++        this.instance.restart_animation_loop();
 +    }
 +
 +    /**
@@ -185,16 +266,26 @@ index ceaf4749..073ea966 100644
       * Returns the master volume of the player.
       *
 diff --git a/web/packages/core/src/internal/player/ruffle-player-element.tsx b/web/packages/core/src/internal/player/ruffle-player-element.tsx
-index d56523aa..086243bb 100644
+index d56523aa..1e64355a 100644
 --- a/web/packages/core/src/internal/player/ruffle-player-element.tsx
 +++ b/web/packages/core/src/internal/player/ruffle-player-element.tsx
-@@ -78,6 +78,21 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
+@@ -78,6 +78,31 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
          return this.#inner.loadedConfig ?? null;
      }
  
 +    /** BetterDDT: expose Flash edit-text focus to injected page scripts. */
 +    get ddtEditFocus(): boolean {
 +        return this.#inner.ddtHasEditFocus();
++    }
++
++    /** BetterDDT: stop the rAF loop before the native shell takes over ticking. */
++    ddtEnableBackgroundTick(): void {
++        this.#inner.ddtEnableBackgroundTick();
++    }
++
++    /** BetterDDT: restart rAF loop after returning from background/launcher. */
++    ddtRestartLoop(): void {
++        this.#inner.ddtRestartLoop();
 +    }
 +
 +    /** BetterDDT: native background ticker entry. */

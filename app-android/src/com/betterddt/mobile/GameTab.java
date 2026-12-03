@@ -5,7 +5,6 @@ import android.content.Context;
 import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.webkit.ConsoleMessage;
@@ -472,16 +471,37 @@ public class GameTab
 
     public void onResume()
     {
+        resumeNow();
+    }
+
+    /** 强制恢复渲染循环（切标签、退出 PiP、回到前台都走这里） */
+    public void resumeNow()
+    {
         stopBackgroundTick();
         webView.onResume();
-        webView.evaluateJavascript("window.__ddtNativeTick=false;window.__ddtAudioSet&&window.__ddtAudioSet(true)", null);
+        String js = "window.__ddtResume&&window.__ddtResume()";
+        webView.evaluateJavascript(js, v -> host.log("resume", account.user + " " + v));
+        // 页面从隐藏切回可见/重新挂载有延迟，补两次确保播放/音频恢复。
+        // __ddtResume 内部是「取消挂起的帧 + 重新请求一帧」的幂等重置，
+        // 重复调用不会再像旧实现那样每调一次就多叠一条 rAF 链。
+        webView.postDelayed(() -> webView.evaluateJavascript(js, null), 300);
+        webView.postDelayed(() -> webView.evaluateJavascript(js, null), 1200);
+        startRenderWatch();
     }
 
     /** 非当前标签：冻结渲染/定时器，改用 Java 侧每 100ms 手动 tick，保持游戏逻辑同步 */
     public void onPause()
     {
-        webView.onPause();
-        webView.evaluateJavascript("window.__ddtNativeTick=true;window.__ddtAudioSet&&window.__ddtAudioSet(false)", null);
+        stopRenderWatch();
+        host.log("pause", account.user);
+        // 不能调用 webView.onPause()：它会把页面里的音频/媒体一起挂起。
+        // 挂起后音频时钟停走、音效实例冻结，切回来时积压的音效一起补播 → 音效错乱。
+        // 隐藏标签由 GONE + 取消 rAF 停渲染，音频继续跑但音量为 0（静音不暂停）。
+        setVolume(0f);
+        // __ddtPause 会先让 Ruffle 退出 rAF 模式（取消挂起的 animation frame），
+        // 之后 tick_for_background 才不会再 queue 新的 rAF —— 否则切回标签时
+        // 积压的 rAF 回调会一次性全部触发，每帧重复跑几十次游戏逻辑（严重卡顿）。
+        webView.evaluateJavascript("window.__ddtPause&&window.__ddtPause()", null);
         startBackgroundTick();
     }
 
@@ -491,6 +511,7 @@ public class GameTab
     private boolean bgTicking;
     private int bgOk;
     private int bgErr;
+    private int bgPaused;
 
     private final Runnable bgTick = new Runnable()
     {
@@ -498,7 +519,9 @@ public class GameTab
         public void run()
         {
             if (!bgTicking) return;
-            String js = "window.__ddtBgTick&&window.__ddtBgTick(" + SystemClock.uptimeMillis() + ")";
+            // 不传时间戳：页面侧统一用 performance.now()（与 rAF 同源），
+            // 避免 uptimeMillis 与 rAF 时间戳混用导致 dt 巨大正/负跳变。
+            String js = "window.__ddtBgTick&&window.__ddtBgTick()";
             webView.evaluateJavascript(js, v ->
             {
                 if (v == null || v.contains("no-player") || v.contains("err"))
@@ -509,6 +532,17 @@ public class GameTab
                 else
                 {
                     bgOk++;
+                    // play=false 说明 tick 没推进游戏（隐藏页被 Ruffle pause 了），
+                    // 这正是账号掉线的前兆，记前几次便于排查。
+                    if (v.contains("play=false"))
+                    {
+                        if (++bgPaused <= 3)
+                            host.log("perf", account.user + " bg tick but paused");
+                    }
+                    else
+                    {
+                        bgPaused = 0;
+                    }
                 }
             });
             bgHandler.postDelayed(this, 100);
@@ -527,6 +561,92 @@ public class GameTab
         bgTicking = false;
         bgHandler.removeCallbacks(bgTick);
     }
+
+    // ------------------------------------------------------------ 渲染看门狗
+    // PiP / 锁屏 / 被遮挡时，页面可能不再出帧（rAF 停摆），Ruffle 的 tick 也就停了：
+    // 游戏心跳、socket 收发全部冻结，服务器会把账号踢下线。
+    // 这里每秒看一次页面的 rAF 计数：确实不出帧了就切到原生 100ms tick 保持在线，
+    // 帧恢复后再切回正常的 rAF 驱动。
+
+    private final Handler watchHandler = new Handler(Looper.getMainLooper());
+    private boolean watching;
+    private boolean watchFallback;
+    private int watchStalled;
+    private double watchLastRaf = -1;
+
+    private void startRenderWatch()
+    {
+        if (watching) return;
+        watching = true;
+        watchStalled = 0;
+        watchLastRaf = -1;
+        watchHandler.postDelayed(watchTick, 1500);
+    }
+
+    private void stopRenderWatch()
+    {
+        watching = false;
+        watchHandler.removeCallbacks(watchTick);
+    }
+
+    private final Runnable watchTick = new Runnable()
+    {
+        @Override
+        public void run()
+        {
+            if (!watching) return;
+            webView.evaluateJavascript("window.__ddtRenderState&&window.__ddtRenderState()", v ->
+            {
+                if (!watching) return;
+                boolean hidden = v != null && v.contains("\"hidden\":true");
+                boolean hasPlayer = v != null && v.contains("\"hasPlayer\":true");
+                double raf = -1;
+                if (v != null)
+                {
+                    int i = v.indexOf("\"raf\":");
+                    if (i >= 0)
+                    {
+                        int j = i + 6, k = j;
+                        while (k < v.length()
+                            && (Character.isDigit(v.charAt(k)) || v.charAt(k) == '.'))
+                        {
+                            k++;
+                        }
+                        try { raf = Double.parseDouble(v.substring(j, k)); }
+                        catch (Exception ignored) {}
+                    }
+                }
+                boolean progress = raf >= 0 && raf != watchLastRaf;
+                watchLastRaf = raf;
+                if (progress)
+                {
+                    watchStalled = 0;
+                    if (watchFallback)
+                    {
+                        watchFallback = false;
+                        stopBackgroundTick();
+                        host.log("perf", account.user + " frames back -> rAF");
+                        webView.evaluateJavascript("window.__ddtResume&&window.__ddtResume()", null);
+                    }
+                }
+                else if (raf >= 0 && hasPlayer)
+                {
+                    watchStalled++;
+                    // 页面明确 hidden：很快确认；仅停帧但没 hidden：更保守（可能是偶发卡顿）
+                    int need = hidden ? 2 : 5;
+                    if (!watchFallback && watchStalled >= need)
+                    {
+                        watchFallback = true;
+                        host.log("perf", account.user + " no frames ("
+                            + (hidden ? "hidden" : "stalled") + ") -> native tick");
+                        webView.evaluateJavascript("window.__ddtPause&&window.__ddtPause()", null);
+                        startBackgroundTick();
+                    }
+                }
+                watchHandler.postDelayed(this, 1000);
+            });
+        }
+    };
 
     /** 战斗仪表盘模式：页面里用来禁用“滑动=滚轮”的手势 */
     public void setBattleMode(boolean on)
@@ -562,13 +682,13 @@ public class GameTab
         bgOk = 0;
         bgErr = 0;
         webView.onPause();
-        webView.evaluateJavascript("window.__ddtNativeTick=true;window.__ddtAudioSet&&window.__ddtAudioSet(false)", null);
+        webView.evaluateJavascript("window.__ddtPause&&window.__ddtPause()", null);
         startBackgroundTick();
         bgHandler.postDelayed(() ->
         {
             stopBackgroundTick();
             webView.onResume();
-            webView.evaluateJavascript("window.__ddtNativeTick=false", null);
+            webView.evaluateJavascript("window.__ddtResume&&window.__ddtResume()", null);
             host.log("perf", account.user + " bg tick test ok=" + bgOk + " err=" + bgErr);
         }, ms);
     }
@@ -576,6 +696,7 @@ public class GameTab
     public void destroy()
     {
         stopBackgroundTick();
+        stopRenderWatch();
         try
         {
             webView.destroy();

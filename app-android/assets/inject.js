@@ -92,19 +92,55 @@
   // 脚本在 <head> 里、页面脚本之前执行，所以立刻装钩子（不能等 DOMContentLoaded）
   installImeGuard();
 
-  // 原生后台低频 tick：非当前标签不跑 rAF，由 Java 每 100ms 调用一次保持游戏同步
-  window.__ddtBgTick = function (ts) {
+  // ---- rAF 心跳计数（诊断 PiP/后台是否还在出帧）----
+  var rafTicks = 0;
+  (function countRaf() {
+    requestAnimationFrame(function () {
+      rafTicks++;
+      countRaf();
+    });
+  })();
+  window.__ddtRafTicks = function () { return rafTicks; };
+
+  // 原生后台低频 tick：非当前标签不跑 rAF，由 Java 每 100ms 调用一次保持游戏同步。
+  // 时间戳一律用页面自己的 performance.now()：它和 rAF 回调时间戳同源。
+  // 绝不能混用 SystemClock.uptimeMillis —— 两者起点差几个小时，
+  // 会让 Ruffle 的 dt 一次是 +N 百万 ms（定时器全部瞬发），一次是 -N 百万 ms
+  // （frame_accumulator 变成巨额负数，游戏几乎不再推进 = 卡死/严重卡顿）。
+  window.__ddtBgTick = function () {
     try {
       var p = document.querySelector('ruffle-player');
       if (!p) return 'no-player';
+      // 隐藏的标签会被 Ruffle 自己的 visibilitychange 处理器 pause()；
+      // pause 之后 core.tick() 直接 return，心跳/定时器全停，服务器就会把账号踢下线。
+      // 原生后台 tick 是这些标签唯一的驱动源，所以每次 tick 前确保 is_playing。
+      if (p.isPlaying !== true) {
+        try { if (typeof p.play === 'function') p.play(); } catch (e) {}
+      }
+      var now = performance.now();
       if (typeof p.ddtTickForBackground === 'function') {
-        p.ddtTickForBackground(ts || performance.now());
-        return 'ok';
+        p.ddtTickForBackground(now);
+        return 'ok play=' + (p.isPlaying === true);
       }
       var inst = p && p.instance;
       if (!inst || !inst.tick_for_background) return 'no-player';
-      inst.tick_for_background(ts || performance.now());
-      return 'ok';
+      inst.tick_for_background(now);
+      return 'ok play=' + (p.isPlaying === true);
+    } catch (e) {
+      return 'err ' + e;
+    }
+  };
+
+  // 渲染/可见性状态，供原生看门狗判断页面是否还在出帧
+  window.__ddtRenderState = function () {
+    try {
+      var p = document.querySelector('ruffle-player');
+      return JSON.stringify({
+        raf: rafTicks,
+        hidden: document.hidden === true,
+        play: p ? p.isPlaying === true : false,
+        hasPlayer: !!p
+      });
     } catch (e) {
       return 'err ' + e;
     }
@@ -275,6 +311,60 @@
     }, true);
   }
   installWheelGesture();
+
+  // 页面可见性变化打到 logcat（WebView 的 onConsoleMessage 会转发到宿主日志）
+  document.addEventListener('visibilitychange', function () {
+    try { console.log('[DDT] visibility hidden=' + document.hidden + ' raf=' + rafTicks); } catch (e) {}
+  });
+
+
+  // 离开当前标签（切到工作台/别的账号/PiP）：交给原生层驱动。
+  // 关键：必须先让 Ruffle 退出 rAF 模式（取消挂起的 animation frame）。
+  // 否则 Java 每 100ms 调一次 tick_for_background，而 Ruffle 仍处于 rAF 模式，
+  // 每次 tick 都会再 requestAnimationFrame 一次；WebView 不可见时这些回调不会执行，
+  // 只会在切回标签时一次性全部触发 —— 每条回调又各自续一条 rAF 链，
+  // 于是每帧要跑几十上百次游戏逻辑，表现为切回后严重卡顿。
+  window.__ddtPause = function () {
+    try {
+      window.__ddtNativeTick = true;
+      var p = document.querySelector('ruffle-player');
+      if (!p) return 'no-player';
+      if (typeof p.ddtEnableBackgroundTick === 'function') p.ddtEnableBackgroundTick();
+      // 注意：这里刻意不挂起 AudioContext。
+      // 挂起后混音线程暂停，但游戏逻辑仍由原生 tick 推进：音效实例会冻结在
+      // 「已开始、未播完」的状态，切回来时一堆积压的音效同时从旧位置接着播，
+      // 听起来就是音效错位/乱序。隐藏标签改为 Java 侧 setVolume(0) 静音，
+      // 音频时钟照常走，音效正常播完，切回来才和画面同步。
+      // Ruffle 的 visibilitychange 处理器会在页面隐藏时 pause()；这里立刻恢复播放，
+      // 让后续的 tick_for_background 真正推进游戏（否则心跳停止 → 掉线）。
+      try { if (p.isPlaying !== true && typeof p.play === 'function') p.play(); } catch (e) {}
+      return 'ok h=' + document.hidden + ' play=' + (p.isPlaying === true) + ' raf=' + rafTicks;
+    } catch (e) {
+      return 'err ' + e;
+    }
+  };
+
+  // 从工作台/后台切回：恢复音频、确保播放，并由 Ruffle 重新起唯一的 rAF 循环。
+  // ddtRestartLoop 内部会先取消挂起的 animation frame 再重新请求一帧（幂等），
+  // 所以这里可以放心被多次调用（切标签、PiP、Activity.onResume 都会调），
+  // 不会像旧实现那样每调一次就多叠一条 rAF 链。
+  window.__ddtResume = function () {
+    try {
+      window.__ddtNativeTick = false;
+      var p = document.querySelector('ruffle-player');
+      if (!p) return 'no-player';
+      try { if (typeof p.play === 'function') p.play(); } catch (e) {}
+      if (typeof p.ddtAudioSet === 'function') p.ddtAudioSet(true);
+      if (typeof p.ddtRestartLoop === 'function') p.ddtRestartLoop();
+      // 让页面按当前视口重算舞台缩放；不要伪造 visibilitychange——
+      // 它会让 Ruffle 按 document.hidden 的真实值再 pause/play 一次，容易打架。
+      try { window.dispatchEvent(new Event('focus')); } catch (e) {}
+      try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+      return 'ok h=' + document.hidden + ' play=' + (p.isPlaying === true) + ' raf=' + rafTicks;
+    } catch (e) {
+      return 'err ' + e;
+    }
+  };
 
   // 聊天输入框是否已聚焦（Flash edit text 焦点，由 Ruffle 暴露）
   window.__ddtChatInputActive = function () {

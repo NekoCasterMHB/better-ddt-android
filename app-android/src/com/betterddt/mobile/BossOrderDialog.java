@@ -241,6 +241,17 @@ public class BossOrderDialog
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         channelSpinner.setAdapter(adapter);
         channelSpinner.setSelection(Math.max(0, Math.min(7, sChannel - 1)));
+        channelSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener()
+        {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id)
+            {
+                sChannel = position + 1;
+            }
+
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
         channelRow.addView(channelSpinner, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams channelLp = new LinearLayout.LayoutParams(
@@ -260,6 +271,15 @@ public class BossOrderDialog
         roomInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         roomInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
         roomInput.setText(sRoom);
+        roomInput.addTextChangedListener(new android.text.TextWatcher()
+        {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable e)
+            {
+                sRoom = e.toString().trim();
+            }
+        });
         roomRow.addView(roomInput, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams roomLp = new LinearLayout.LayoutParams(
@@ -290,6 +310,15 @@ public class BossOrderDialog
         passwordInput.setInputType(InputType.TYPE_CLASS_TEXT
             | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         passwordInput.setText(sPassword);
+        passwordInput.addTextChangedListener(new android.text.TextWatcher()
+        {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable e)
+            {
+                sPassword = e.toString().trim();
+            }
+        });
         passwordInput.setVisibility(sHasPassword ? View.VISIBLE : View.GONE);
         form.addView(passwordInput);
 

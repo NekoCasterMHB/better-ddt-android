@@ -206,16 +206,108 @@ public class ProxyServer
         if (path.isEmpty()) path = "/";
 
         String upstream = scheme + "://" + host + path;
-        String cacheKey = cacheKeyOf(upstream);
+        String pathOnly = path;
+        int pq = pathOnly.indexOf('?');
+        if (pq >= 0) pathOnly = pathOnly.substring(0, pq);
+        boolean cacheable = isCacheable(pathOnly);
+        String cacheKey = cacheKeyOf(cacheKeyUrl(upstream));
         byte[] cached = readCache(cacheKey);
         if (cached != null && "GET".equals(method))
         {
-            respondBytes(socket, 200, mimeOf(path), cached,
-                isCacheable(path) ? "public, max-age=3600" : "no-store");
+            String cacheMime = readCacheMime(cacheKey);
+            log("cache hit " + cached.length + "B " + upstream);
+            respondBytes(socket, 200, cacheMime != null ? cacheMime : mimeOf(pathOnly), cached,
+                cacheable ? "public, max-age=3600" : "no-store");
             return;
         }
         log(method + " " + upstream);
 
+        // 瞬态网络错误（连接被重置/中断）重试：游戏加载器拿到 502 会卡在黑屏，
+        // 之前 resourceUpFile.xml 一次 SocketException 就让整个 Loading 停在半路。
+        int attempts = "GET".equals(method) ? 3 : 1;
+        Upstream up = null;
+        Exception lastError = null;
+        for (int attempt = 0; attempt < attempts && up == null; attempt++)
+        {
+            try
+            {
+                up = fetchUpstream(method, upstream, host, headers);
+            }
+            catch (Exception e)
+            {
+                lastError = e;
+                if (attempt + 1 < attempts)
+                {
+                    log("proxy retry " + (attempt + 1) + " " + upstream + " : " + e);
+                    try { Thread.sleep(200L * (attempt + 1)); }
+                    catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+        }
+        if (up == null)
+        {
+            log("proxy fail " + upstream + " : " + lastError);
+            respondText(socket, 502, "text/plain; charset=utf-8", "upstream error: " + lastError);
+            return;
+        }
+
+        int code = up.code;
+        byte[] body = up.body != null ? up.body : new byte[0];
+        String mime = up.contentType != null ? up.contentType : mimeOf(pathOnly);
+        String lower = mime.toLowerCase(Locale.ROOT);
+        boolean looksBinary = body.length > 3 &&
+            (body[0] == 'Z' || body[0] == 'C' || body[0] == 'F') &&
+            (body[1] == 'W' || body[1] == 'S') && body[2] == 'S';
+        if (looksBinary) lower = "binary";
+        if (lower.contains("text/html") || lower.contains("xml") || lower.contains("javascript")
+            || lower.contains("json") || lower.contains("text/css"))
+        {
+            Charset cs = charsetOf(up.contentType, body);
+            String text = decodeStrict(body, cs);
+            if (text == null)
+            {
+                // 编码判断错误：绝不能改写，原样透传（否则会破坏游戏数据）
+                log("skip rewrite (charset mismatch) " + upstream);
+            }
+            else if (!text.contains("http://") && !text.contains("https://")
+                && !lower.contains("text/html"))
+            {
+                // 无需改写，也无需重编码
+            }
+            else
+            {
+                String rewritten = rewriteUrls(text);
+                if (lower.contains("text/html")) rewritten = injectRuffle(rewritten, host);
+                body = rewritten.getBytes(cs);
+                if (!lower.contains("charset=")) mime = mime + "; charset=" + cs.name().toLowerCase(Locale.ROOT);
+            }
+        }
+        log("<- " + code + " " + body.length + "B [" + mime + "] " + upstream);
+        if (code == 200 && "GET".equals(method) && cacheable)
+        {
+            writeCache(cacheKey, body, mime);
+        }
+        respondBytes(socket, code, mime, body,
+            cacheable ? "public, max-age=3600" : "no-store");
+    }
+
+    /** 上游响应（已解压） */
+    private static final class Upstream
+    {
+        int code;
+        String contentType;
+        byte[] body;
+    }
+
+    /**
+     * 拉取上游。默认 HttpURLConnection 自带连接池，**成功后不要 disconnect**，
+     * 让连接回到 keep-alive 池；否则每个资源都要重新建 TCP 连接（跨网到 7road
+     * 单次 TCP 握手 ~100-200ms，启动时上百个请求就是十几秒）。
+     * 同时请求 gzip：zhancode.txt 1.5MB、language.txt 200KB 这类文本能压缩一个数量级。
+     */
+    private Upstream fetchUpstream(String method, String upstream, String host,
+                                   Map<String, String> headers) throws IOException
+    {
         HttpURLConnection conn = null;
         try
         {
@@ -224,7 +316,7 @@ public class ProxyServer
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("Accept-Encoding", "identity");
+            conn.setRequestProperty("Accept-Encoding", "gzip, deflate");
             String ua = headers.get("user-agent");
             conn.setRequestProperty("User-Agent", ua != null ? ua : activity.browserUserAgent());
             String cookie = cookies.get(host);
@@ -240,74 +332,97 @@ public class ProxyServer
                 conn.getOutputStream().close();
             }
 
-            int code = conn.getResponseCode();
-            String contentType = conn.getContentType();
+            Upstream up = new Upstream();
+            up.code = conn.getResponseCode();
+            up.contentType = conn.getContentType();
             String setCookie = conn.getHeaderField("Set-Cookie");
             if (setCookie != null)
             {
-                String key = host;
-                String existing = cookies.get(key);
+                String existing = cookies.get(host);
                 String value = setCookie.split(";")[0];
-                cookies.put(key, existing == null ? value : existing + "; " + value);
+                cookies.put(host, existing == null ? value : existing + "; " + value);
             }
-
-            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            if (is != null)
+            InputStream is = up.code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            byte[] raw = readAll(is);
+            up.body = decodeContentEncoding(raw, conn.getContentEncoding());
+            if (up.body != raw)
             {
-                byte[] buf = new byte[32768];
-                int n;
-                while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-                is.close();
+                log("gzip " + raw.length + "B -> " + up.body.length + "B " + upstream);
             }
-            byte[] body = bos.toByteArray();
-
-            String mime = contentType != null ? contentType : mimeOf(path);
-            String lower = mime.toLowerCase(Locale.ROOT);
-            boolean looksBinary = body.length > 3 &&
-                (body[0] == 'Z' || body[0] == 'C' || body[0] == 'F') &&
-                (body[1] == 'W' || body[1] == 'S') && body[2] == 'S';
-            if (looksBinary) lower = "binary";
-            if (lower.contains("text/html") || lower.contains("xml") || lower.contains("javascript")
-                || lower.contains("json") || lower.contains("text/css"))
-            {
-                Charset cs = charsetOf(contentType, body);
-                String text = decodeStrict(body, cs);
-                if (text == null)
-                {
-                    // 编码判断错误：绝不能改写，原样透传（否则会破坏游戏数据）
-                    log("skip rewrite (charset mismatch) " + upstream);
-                }
-                else if (!text.contains("http://") && !text.contains("https://")
-                    && !lower.contains("text/html"))
-                {
-                    // 无需改写，也无需重编码
-                }
-                else
-                {
-                    String rewritten = rewriteUrls(text);
-                    if (lower.contains("text/html")) rewritten = injectRuffle(rewritten, host);
-                    body = rewritten.getBytes(cs);
-                    if (!lower.contains("charset=")) mime = mime + "; charset=" + cs.name().toLowerCase(Locale.ROOT);
-                }
-            }
-            log("<- " + code + " " + body.length + "B [" + mime + "] " + upstream);
-            if (code == 200 && "GET".equals(method) && isCacheable(path))
-            {
-                writeCache(cacheKey, body);
-            }
-            respondBytes(socket, code, mime, body,
-                isCacheable(path) ? "public, max-age=3600" : "no-store");
+            return up;
         }
-        catch (Exception e)
+        catch (IOException e)
         {
-            log("proxy fail " + upstream + " : " + e);
-            respondText(socket, 502, "text/plain; charset=utf-8", "upstream error: " + e);
+            // 失败时断开，避免坏连接留在池里
+            if (conn != null) conn.disconnect();
+            throw e;
+        }
+    }
+
+    private static byte[] readAll(InputStream is) throws IOException
+    {
+        if (is == null) return new byte[0];
+        try
+        {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
         }
         finally
         {
-            if (conn != null) conn.disconnect();
+            try { is.close(); } catch (IOException ignored) {}
         }
+    }
+
+    private static byte[] decodeContentEncoding(byte[] raw, String encoding) throws IOException
+    {
+        if (raw == null || raw.length == 0 || encoding == null) return raw;
+        String e = encoding.toLowerCase(Locale.ROOT);
+        if (e.contains("gzip"))
+        {
+            try (java.util.zip.GZIPInputStream gz =
+                     new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(raw)))
+            {
+                return readAll(gz);
+            }
+        }
+        if (e.contains("deflate"))
+        {
+            try (java.util.zip.InflaterInputStream in =
+                     new java.util.zip.InflaterInputStream(new java.io.ByteArrayInputStream(raw)))
+            {
+                return readAll(in);
+            }
+        }
+        return raw;
+    }
+
+    /**
+     * 归一化缓存 key：去掉每次都会变的缓存击穿参数（rnd/rand/_/t/timestamp）。
+     * .swf 再去掉每次登录都变的 user/key/config（SWF 字节与登录态无关，v 才是版本）。
+     * 不归一化的话，带 ?rnd= 的静态资源（zhancode.txt、templatealllist.xml、各 SWF）
+     * 每次启动都是 cache miss，重复下载几 MB —— 这是黑屏时间的主要来源之一。
+     */
+    private static String cacheKeyUrl(String url)
+    {
+        int q = url.indexOf('?');
+        if (q < 0) return url;
+        String base = url.substring(0, q);
+        boolean isSwf = base.toLowerCase(Locale.ROOT).contains(".swf");
+        StringBuilder keep = new StringBuilder();
+        for (String kv : url.substring(q + 1).split("&"))
+        {
+            if (kv.isEmpty()) continue;
+            int e = kv.indexOf('=');
+            String k = (e >= 0 ? kv.substring(0, e) : kv).toLowerCase(Locale.ROOT);
+            if (k.equals("rnd") || k.equals("rand") || k.equals("_") || k.equals("t")
+                || k.equals("_t") || k.equals("timestamp")) continue;
+            if (isSwf && (k.equals("key") || k.equals("user") || k.equals("config"))) continue;
+            keep.append('&').append(kv);
+        }
+        return keep.length() == 0 ? base : base + "?" + keep.substring(1);
     }
 
     /** 绝对 URL → 本地 /p/ 形式（仅限游戏相关域名） */
@@ -374,8 +489,8 @@ public class ProxyServer
             + "<style>html,body{margin:0;padding:0;background:#000;overflow:hidden;}"
             + "ruffe-player,ruffle-player,canvas{touch-action:none;}</style>"
             + "<script>window.__DDT_CFG=" + cfg + ";</script>"
-            + "<script src=\"/__ruffle/ruffle.js?rev=20261202d\"></script>"
-            + "<script src=\"/__inject.js?rev=20261203c\"></script>";
+            + "<script src=\"/__ruffle/ruffle.js?rev=20261204a\"></script>"
+            + "<script src=\"/__inject.js?rev=20261204d\"></script>";
         int idx = html.toLowerCase(Locale.ROOT).indexOf("<head");
         if (idx >= 0)
         {
@@ -546,10 +661,15 @@ public class ProxyServer
     private static boolean isCacheable(String path)
     {
         String p = path.toLowerCase(Locale.ROOT);
+        // 注意 path 带查询串时 endsWith(".xml") 会永远为假，必须先剥掉查询串
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
         return p.contains(".swf") || p.endsWith(".png") || p.endsWith(".jpg")
-            || p.endsWith(".gif") || p.endsWith(".mp3") || p.endsWith(".xml")
-            || p.endsWith(".txt") || p.endsWith(".js") || p.endsWith(".css")
-            || p.endsWith(".json") || p.startsWith("/flash/") || p.startsWith("/Resource/");
+            || p.endsWith(".jpeg") || p.endsWith(".gif") || p.endsWith(".mp3")
+            || p.endsWith(".flv") || p.endsWith(".xml") || p.endsWith(".txt")
+            || p.endsWith(".js") || p.endsWith(".css") || p.endsWith(".json")
+            || p.endsWith(".otf") || p.endsWith(".ttf")
+            || p.startsWith("/flash/") || p.startsWith("/resource/");
     }
 
     private static String cacheKeyOf(String url)
@@ -592,13 +712,40 @@ public class ProxyServer
         }
     }
 
-    private void writeCache(String key, byte[] body)
+    private void writeCache(String key, byte[] body, String mime)
     {
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(new java.io.File(cacheDir, key + ".bin")))
         {
             out.write(body);
         }
         catch (Exception ignored) {}
+        // 原始 Content-Type 单独存一份：缓存命中时按原 mime 回给页面（尤其 XML/txt 的 charset）
+        if (mime != null)
+        {
+            try (java.io.FileOutputStream out =
+                     new java.io.FileOutputStream(new java.io.File(cacheDir, key + ".mime")))
+            {
+                out.write(mime.getBytes("UTF-8"));
+            }
+            catch (Exception ignored) {}
+        }
+    }
+
+    private String readCacheMime(String key)
+    {
+        java.io.File f = new java.io.File(cacheDir, key + ".mime");
+        if (!f.exists()) return null;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f))
+        {
+            byte[] buf = new byte[(int) f.length()];
+            int off = 0, n;
+            while (off < buf.length && (n = in.read(buf, off, buf.length - off)) > 0) off += n;
+            return new String(buf, 0, off, "UTF-8");
+        }
+        catch (Exception e)
+        {
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------- helpers
@@ -709,6 +856,9 @@ public class ProxyServer
         if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
         if (p.endsWith(".gif")) return "image/gif";
         if (p.endsWith(".mp3")) return "audio/mpeg";
+        if (p.endsWith(".flv")) return "video/x-flv";
+        if (p.endsWith(".txt")) return "text/plain; charset=utf-8";
+        if (p.endsWith(".otf")) return "font/otf";
         if (p.endsWith(".woff2")) return "font/woff2";
         if (p.endsWith(".woff")) return "font/woff";
         if (p.endsWith(".ttf")) return "font/ttf";

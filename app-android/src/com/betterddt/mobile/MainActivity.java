@@ -82,6 +82,8 @@ public class MainActivity extends Activity implements GameTab.Host
     private final Map<String, GameTab> tabs = new LinkedHashMap<>();
     private android.webkit.WebView debugView;
     private String activeTabId = null;
+    /** 标签集合变化（新建标签）后需要重建左栏；回合信号的重复激活不应触发重建 */
+    private boolean railsDirty;
 
     // 语音聊天输入（录音 → 本地 SenseVoice 识别 → 填入游戏聊天框）
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -540,6 +542,8 @@ public class MainActivity extends Activity implements GameTab.Host
 
     private void buildLauncher()
     {
+        if (launcher != null && launcher.getParent() instanceof ViewGroup)
+            ((ViewGroup) launcher.getParent()).removeView(launcher);
         launcher = new LinearLayout(this);
         launcher.setOrientation(LinearLayout.VERTICAL);
         launcher.setBackgroundColor(C_BG);
@@ -582,7 +586,26 @@ public class MainActivity extends Activity implements GameTab.Host
 
         launcher.addView(ops);
 
-        root.removeAllViews();
+        // 有游戏视图时保留 WebView 挂载，账号列表只作为覆盖层（避免反复 detach 导致画面冻结）
+        if (tabs.isEmpty() || gameArea == null)
+        {
+            root.removeAllViews();
+            gameArea = null;
+            leftRail = null;
+            rightRail = null;
+            arrowLeft = null;
+            arrowRight = null;
+            leftAccountList = null;
+            leftBottomBar = null;
+            arrowUp = null;
+            arrowDown = null;
+            micButton = null;
+            micNormalBg = null;
+            battleLayer = null;
+            battleViews.clear();
+            editorLayer = null;
+            uiEditing = false;
+        }
         root.addView(launcher, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -633,10 +656,44 @@ public class MainActivity extends Activity implements GameTab.Host
             row.addView(label, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+            // 已登录过的账号（有标签页）= 在线：按钮显示「进入游戏」，并多一个「下线」
+            boolean online = tabs.containsKey(a.id);
+
             Button enter = new Button(this);
-            enter.setText(tabs.containsKey(a.id) ? "进入标签" : "进入游戏");
+            enter.setText(online ? "进入游戏" : "登录游戏");
+            if (online)
+            {
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(0xFF2A6FD6);
+                bg.setCornerRadius(dp(8));
+                enter.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x55FFFFFF), bg, null));
+                enter.setTextColor(Color.WHITE);
+            }
             enter.setOnClickListener(v -> openTab(a));
             row.addView(enter);
+
+            // 在线账号在「进入游戏」后面再给一个红色「下线」按钮
+            if (online)
+            {
+                Button offline = new Button(this);
+                offline.setText("下线");
+                GradientDrawable redBg = new GradientDrawable();
+                redBg.setColor(0xFFE5484D);
+                redBg.setCornerRadius(dp(8));
+                offline.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x55FFFFFF), redBg, null));
+                offline.setTextColor(Color.WHITE);
+                offline.setOnClickListener(v ->
+                {
+                    closeTab(a.id);
+                    refreshLauncher();
+                });
+                LinearLayout.LayoutParams offLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                offLp.setMargins(dp(8), 0, 0, 0);
+                row.addView(offline, offLp);
+            }
 
             row.setOnLongClickListener(v ->
             {
@@ -866,6 +923,7 @@ public class MainActivity extends Activity implements GameTab.Host
                 bossPanel.onHidden();
                 bossPanel = null;
             }
+            updateBossRailButton();
         });
         d.show();
     }
@@ -1348,6 +1406,7 @@ public class MainActivity extends Activity implements GameTab.Host
     {
         stopBootWatch();
         bootOverlay = null;
+        launcher = null;
         editorLayer = null;
         battleLayer = null;
         battleViews.clear();
@@ -1370,7 +1429,7 @@ public class MainActivity extends Activity implements GameTab.Host
         leftRail.setPadding(dp(4), dp(6), dp(4), dp(6));
 
         // 左栏固定结构：工作台 + 可滚动账号列表（权重） + 底部固定区（▲▼ + 麦克风）
-        Button leftWorkbench = railButton("工作台");
+        Button leftWorkbench = railButton("账号列表");
         leftWorkbench.setOnClickListener(v -> showLauncher());
         leftRail.addView(leftWorkbench);
 
@@ -1466,6 +1525,7 @@ public class MainActivity extends Activity implements GameTab.Host
         });
 
         refreshRails();
+        applyPipChrome();
     }
 
     /** 右侧工具栏（当前为占位：托管/设置/两个预留按钮） */
@@ -1504,12 +1564,27 @@ public class MainActivity extends Activity implements GameTab.Host
         });
         rightRail.addView(turn);
 
-        Button settings = railButton("设置");
-        settings.setOnClickListener(v -> showSettings());
-        rightRail.addView(settings);
+        // 第七大道怀旧服 + Boss 站已登录：回合按钮下方给一个红色下单入口
+        // 右栏在 activeTabId 赋值前就会构建，所以按钮常驻、按条件切可见性
+        Button boss = railButton("购买boss");
+        android.graphics.drawable.GradientDrawable bossBg =
+            new android.graphics.drawable.GradientDrawable();
+        bossBg.setColor(0xFFD23B3B);
+        bossBg.setCornerRadius(dp(8));
+        boss.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x66FFFFFF), bossBg, null));
+        boss.setTextColor(Color.WHITE);
+        boss.setOnClickListener(v -> openBossOrderFromRail());
+        rightBossButton = boss;
+        rightRail.addView(boss);
 
-
-        Button keys = railButton("战斗界面");
+        Button keys = railButton("战斗UI");
+        GradientDrawable keysBg = new GradientDrawable();
+        keysBg.setColor(0xFFF0812C);
+        keysBg.setCornerRadius(dp(8));
+        keys.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x66FFFFFF), keysBg, null));
+        keys.setTextColor(Color.WHITE);
         keys.setOnClickListener(v -> buildBattleRail());
         rightRail.addView(keys);
 
@@ -1520,6 +1595,55 @@ public class MainActivity extends Activity implements GameTab.Host
             battleLayer.setVisibility(View.GONE);
         }
         battleViews.clear();
+        applyPipChrome();
+    }
+
+    /** 第七大道怀旧服（Boss 站只支持这个渠道） */
+    private boolean isBossChannel(String platform)
+    {
+        if (platform == null) return false;
+        String p = platform.trim();
+        return p.contains("怀旧") || "7road经典".equals(p);
+    }
+
+    /** 当前标签是否满足「第七大道怀旧服 + Boss 站已登录」 */
+    private boolean bossRailVisible()
+    {
+        GameTab t = activeTabId == null ? null : tabs.get(activeTabId);
+        return t != null
+            && isBossChannel(t.account.platform)
+            && new BossSiteClient(this).hasToken();
+    }
+
+    private void updateBossRailButton()
+    {
+        if (rightBossButton == null) return;
+        rightBossButton.setVisibility(bossRailVisible() ? View.VISIBLE : View.GONE);
+    }
+
+    /** 右侧栏「购买boss」：先取一次放量，再弹下单框 */
+    private void openBossOrderFromRail()
+    {
+        final BossSiteClient client = new BossSiteClient(this);
+        if (!client.hasToken())
+        {
+            toast("请先在 设置 → Boss下单 登录");
+            return;
+        }
+        client.fetchAvailability(new BossSiteClient.Result<BossSiteClient.Supply>()
+        {
+            @Override
+            public void ok(BossSiteClient.Supply value)
+            {
+                BossOrderDialog.show(MainActivity.this, value, () -> refreshRails());
+            }
+
+            @Override
+            public void fail(String message, int code)
+            {
+                BossOrderDialog.show(MainActivity.this, null, () -> refreshRails());
+            }
+        });
     }
 
     private Button railButton(String text)
@@ -1559,6 +1683,7 @@ public class MainActivity extends Activity implements GameTab.Host
     private boolean editorWasBattle;
     private Dialog settingsDialog;
     private BossSettingsPanel bossPanel;
+    private Button rightBossButton;
 
     private View bootOverlay;
     private Runnable bootPoll;
@@ -1756,23 +1881,58 @@ public class MainActivity extends Activity implements GameTab.Host
         return g;
     }
 
-    private Button battleArrowButton(String text, final String arrow)
+    /** 自定义按钮同款白色半透明风格；方向键用圆角长方形 */
+    private GradientDrawable battleArrowBg(int fill)
+    {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(14));
+        g.setStroke(dp(1), 0xAAFFFFFF);
+        return g;
+    }
+
+    /** 方向键视觉样式（不含触控）：实际按钮和编辑器代理共用 */
+    private Button battleArrowStyleButton(String text)
     {
         Button b = battleTextButton(text);
         b.setTextSize(20);
+        b.setShadowLayer(dp(2), 0, dp(1), 0xAA000000);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x33FFFFFF), battleArrowBg(0x40FFFFFF), null));
+        return b;
+    }
+
+    /** 战斗仪表盘顶部「退出战斗UI」按钮（橙色） */
+    private Button battleExitButton()
+    {
+        Button b = battleTextButton("退出战斗UI");
+        b.setTextSize(11);
+        b.setSingleLine(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFFF0812C);
+        bg.setCornerRadius(dp(8));
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x44FFFFFF), bg, null));
+        return b;
+    }
+
+    private Button battleArrowButton(String text, final String arrow)
+    {
+        Button b = battleArrowStyleButton(text);
         b.setOnTouchListener((v, e) ->
         {
             switch (e.getActionMasked())
             {
                 case MotionEvent.ACTION_DOWN:
-                    v.setBackground(battleTextBg(0xCC3A6EA5));
+                    // 按住提亮一档，保留「按住持续移动」的视觉反馈
+                    v.setBackground(battleArrowBg(0x66FFFFFF));
                     fireTabArrow(arrow, true);
                     return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     v.setBackground(new android.graphics.drawable.RippleDrawable(
-                        android.content.res.ColorStateList.valueOf(0x44FFFFFF),
-                        battleTextBg(0xCC1A2029), null));
+                        android.content.res.ColorStateList.valueOf(0x33FFFFFF),
+                        battleArrowBg(0x40FFFFFF), null));
                     fireTabArrow(arrow, false);
                     return true;
                 default:
@@ -1875,7 +2035,7 @@ public class MainActivity extends Activity implements GameTab.Host
         battleViews.clear();
         battleLayer.setVisibility(View.VISIBLE);
 
-        addBattleView("back", battleTextButton("返回"), dp(72), dp(40));
+        addBattleView("back", battleExitButton(), dp(72), dp(40));
         addBattleView("quick",
             battleTextButton(movesOpen ? "收起出招" : "快捷出招"),
             dp(72), dp(40));
@@ -1901,6 +2061,7 @@ public class MainActivity extends Activity implements GameTab.Host
             buildBattleRail();
         });
         updateLeftArrows();
+        applyPipChrome();
     }
 
     // ------------------------------------------------------------ 战斗 UI 编辑器
@@ -1986,7 +2147,7 @@ public class MainActivity extends Activity implements GameTab.Host
         left.setPadding(dp(4), dp(6), dp(4), dp(6));
 
         TextView workbench = new TextView(this);
-        workbench.setText("工作台");
+        workbench.setText("账号列表");
         workbench.setTextColor(Color.WHITE);
         workbench.setTextSize(14);
         workbench.setGravity(Gravity.CENTER);
@@ -2156,12 +2317,12 @@ public class MainActivity extends Activity implements GameTab.Host
     {
         switch (id)
         {
-            case "back":     return battleTextButton("返回");
+            case "back":     return battleExitButton();
             case "quick":    return battleTextButton("快捷出招");
-            case "up":       return battleTextButton("▲");
-            case "down":     return battleTextButton("▼");
-            case "left":     return battleTextButton("◀");
-            case "right":    return battleTextButton("▶");
+            case "up":       return battleArrowStyleButton("▲");
+            case "down":     return battleArrowStyleButton("▼");
+            case "left":     return battleArrowStyleButton("◀");
+            case "right":    return battleArrowStyleButton("▶");
             case "plane":    return plainImage("ui/plane_button.png");
             case "ultimate": return plainImage("ui/ultimate_button.png");
             case "fire":     return plainImage("ui/fire_button.png");
@@ -2712,7 +2873,7 @@ public class MainActivity extends Activity implements GameTab.Host
             cg.setCornerRadius(dp(8));
             card.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x33FFFFFF), cg, null));
-            card.setPadding(dp(3), dp(6), dp(3), dp(6));
+            card.setPadding(0, dp(1), 0, dp(1));
 
             String seq = m.seq == null ? "" : m.seq;
             LinearLayout row = null;
@@ -2726,14 +2887,14 @@ public class MainActivity extends Activity implements GameTab.Host
                     card.addView(row);
                 }
                 SkillIconView iv = new SkillIconView(seq.charAt(i) - '0');
-                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(20), dp(20));
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(25), dp(25));
                 ilp.setMargins(dp(1), dp(1), dp(1), dp(1));
                 row.addView(iv, ilp);
             }
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, dp(4), 0, 0);
+            lp.setMargins(0, dp(8), 0, 0);
             card.setLayoutParams(lp);
             card.setOnClickListener(v -> playMove(m.seq));
             card.setOnLongClickListener(v ->
@@ -3871,13 +4032,8 @@ public class MainActivity extends Activity implements GameTab.Host
             t.webView.setVisibility(View.GONE);
             t.onPause();
         }
-        root.removeAllViews();
-        gameArea = null;
-        battleLayer = null;
-        editorLayer = null;
-        battleViews.clear();
-        stopBootWatch();
-        bootOverlay = null;
+        if (battleLayer != null) battleLayer.setVisibility(View.GONE);
+        hideBootOverlay();
         uiEditing = false;
         if (settingsDialog != null)
         {
@@ -3889,24 +4045,17 @@ public class MainActivity extends Activity implements GameTab.Host
             bossPanel = null;
         }
         settingsDialog = null;
-        leftRail = null;
-        rightRail = null;
-        arrowLeft = null;
-        arrowRight = null;
-        leftAccountList = null;
-        leftBottomBar = null;
-        arrowUp = null;
-        arrowDown = null;
-        micButton = null;
-        micNormalBg = null;
-        voiceOverlay = null;
-        voiceOverlayCard = null;
-        voiceOverlayTitle = null;
         buildLauncher();
+        updatePipState();
     }
 
     private void openTab(AccountStore.Account account)
     {
+        if (launcher != null && launcher.getParent() instanceof ViewGroup)
+        {
+            ((ViewGroup) launcher.getParent()).removeView(launcher);
+            launcher = null;
+        }
         GameTab tab = tabs.get(account.id);
         boolean isNew = (tab == null);
         if (tab == null)
@@ -3914,6 +4063,9 @@ public class MainActivity extends Activity implements GameTab.Host
             buildGameViews();
             tab = new GameTab(this, this, account);
             tabs.put(account.id, tab);
+            // buildGameViews() 里的 refreshRails() 发生在 tabs.put 之前，
+            // 新标签不在那次刷新里；标记脏，保证 activateTab 一定重建左栏。
+            railsDirty = true;
             gameArea.addView(tab.webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             tab.webView.setVisibility(View.GONE);
@@ -3957,9 +4109,15 @@ public class MainActivity extends Activity implements GameTab.Host
             gt.setVolume(e.getKey().equals(id) && !gt.muted ? 1f : 0f);
         }
         styleTurnButton(rightTurnButton, target.turnAction);
+        updateBossRailButton();
         target.setBattleMode(battleMode);
-        // 同一标签重复激活（如每次回合信号）不重建左栏，避免打断长按/拖动
-        if (!wasActive) refreshRails();
+        // 同一标签重复激活（如每次回合信号）不重建左栏，避免打断长按/拖动；
+        // 但标签集合刚变化过（railsDirty）时必须重建，否则新标签的卡片不会出现。
+        if (!wasActive || railsDirty)
+        {
+            railsDirty = false;
+            refreshRails();
+        }
     }
 
     private void closeTab(String id)
@@ -3975,7 +4133,11 @@ public class MainActivity extends Activity implements GameTab.Host
         updatePipState();
         if (tabs.isEmpty())
         {
-            // 关闭最后一个账号标签：自动回工作台
+            // 关闭最后一个账号标签：自动回工作台。
+            // activeTabId 必须清空：否则立刻重新打开同一个账号时 activateTab 会
+            // 认为「已经在激活状态」而跳过 refreshRails，新卡片就不出现在左栏。
+            activeTabId = null;
+            railsDirty = false;
             showLauncher();
             return;
         }
@@ -3990,6 +4152,7 @@ public class MainActivity extends Activity implements GameTab.Host
     private void refreshRails()
     {
         if (leftAccountList == null) return;
+        updateBossRailButton();
         leftAccountList.removeAllViews();
 
         for (Map.Entry<String, GameTab> e : tabs.entrySet())
@@ -4007,10 +4170,9 @@ public class MainActivity extends Activity implements GameTab.Host
             card.setText(label + mark);
             card.setTextSize(11);
             card.setAllCaps(false);
-            int baseColor = behaviorColor(action);
-            int cardColor = active ? baseColor
-                : ((baseColor & 0x00FFFFFF) | 0xB3000000);
-            card.setBackgroundColor(cardColor);
+            // 当前标签保持行为色高亮；后台标签统一用灰色，不做降亮处理
+            card.setBackgroundColor(active ? behaviorColor(action) : 0xFF3A3F47);
+            card.setTextColor(active ? Color.WHITE : 0xFFD6DBE2);
             card.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             addRipple(card);
             card.setPadding(dp(1), dp(10), dp(1), dp(10));
@@ -4566,6 +4728,14 @@ public class MainActivity extends Activity implements GameTab.Host
     {
         super.onResume();
         updatePipState();
+        // 从后台/PiP 回到前台：明确恢复当前标签的渲染循环。
+        // 停在工作台时不要恢复（标签仍是隐藏的，恢复会空跑），等用户点进标签再走 activateTab。
+        GameTab active = launcher == null && activeTabId != null ? tabs.get(activeTabId) : null;
+        if (active != null)
+        {
+            active.resumeNow();
+            ui.postDelayed(active::resumeNow, 600);
+        }
     }
 
     /** Android 11 及以下：按 Home 时手动进入悬浮小窗（12+ 用 autoEnter） */
@@ -4583,6 +4753,7 @@ public class MainActivity extends Activity implements GameTab.Host
         try
         {
             boolean want = store != null && store.pipEnabled() && !tabs.isEmpty()
+                && launcher == null
                 && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
             if (Build.VERSION.SDK_INT >= 31)
             {
@@ -4660,14 +4831,20 @@ public class MainActivity extends Activity implements GameTab.Host
         pipActive = inPip;
         log("pip", inPip ? "on" : "off");
         applyPipLayout(inPip);
+        // PiP 进出会冻结/恢复 WebView 的 rAF，必须显式重启，否则回到全屏后卡屏
+        GameTab active = activeTabId == null ? null : tabs.get(activeTabId);
+        if (active != null)
+        {
+            ui.postDelayed(active::resumeNow, inPip ? 150 : 100);
+            ui.postDelayed(active::resumeNow, inPip ? 900 : 800);
+        }
     }
 
     /** 悬浮小窗里只保留游戏画面：隐藏两侧栏和方向键；退出后恢复 */
     private void applyPipLayout(boolean pip)
     {
-        int railVis = pip ? View.GONE : View.VISIBLE;
-        if (leftRail != null) leftRail.setVisibility(railVis);
-        if (rightRail != null) rightRail.setVisibility(railVis);
+        if (leftRail != null) leftRail.setVisibility(pip ? View.GONE : View.VISIBLE);
+        if (rightRail != null) rightRail.setVisibility(pip ? View.GONE : View.VISIBLE);
         if (battleLayer != null)
             battleLayer.setVisibility((!pip && battleMode) ? View.VISIBLE : View.GONE);
         if (pip)
@@ -4702,6 +4879,14 @@ public class MainActivity extends Activity implements GameTab.Host
             ui.postDelayed(t::refitNow, 350);
             ui.postDelayed(t::refitNow, 900);
         }
+    }
+
+    /** 小窗时只留游戏画面：工具栏重建后也要重新把两侧栏压下去 */
+    private void applyPipChrome()
+    {
+        if (leftRail != null) leftRail.setVisibility(pipActive ? View.GONE : View.VISIBLE);
+        if (rightRail != null) rightRail.setVisibility(pipActive ? View.GONE : View.VISIBLE);
+        if (pipActive && battleLayer != null) battleLayer.setVisibility(View.GONE);
     }
 
     /** 首次启动提示把省电策略设为「无限制」，否则后台容易被系统冻结断线 */
