@@ -3,9 +3,16 @@
 弹弹堂（7road / 4399 / 7k7k）第三方安卓客户端。技术路线为 **WebView + 自编译 Ruffle 0.8.0 + 本地 HTTP/WS 网关**，
 在手机上直接运行原版 Flash 游戏，支持多开、回合托管、语音输入与战斗 UI 自定义。
 
-> 早期的 HARMAN AIR 方案（`app/` 目录）已被证伪并停用：
-> ANE 在 AIR 51 Android 上不可用；游戏依赖运行时字节码 eval（hurlant loader），AIR 的 AOT 模型无法执行。
-> 当前主线是 `app-android/` 的 Java 实现。
+## 下载最新版
+
+**永久链接（始终指向最新版本，不会随版本更新失效）：**
+
+<https://ddt-update.orange-trees.com/android/download/latest>
+
+- 当前版本：**1.0.1**（APK 约 283MB，内置 SenseVoice 语音模型）
+- 版本检测 / 更新说明：<https://ddt-update.orange-trees.com/android/version>
+
+> 早期 HARMAN AIR 方案（ANE 不可用、无法执行运行时字节码 eval）已被证伪并删除；当前主线是 `app-android/` 的 WebView + Ruffle 实现。
 
 ## 当前状态（2026-12-03）
 
@@ -23,9 +30,8 @@
 | `app-android/assets/sensevoice/` | SenseVoice 模型 + tokens（模型走 Git LFS） |
 | `patches/` | Ruffle 补丁文件与重建步骤 |
 | `third_party/ruffle-src/` | 本地 Ruffle 源码（不入库，按 `patches/README.md` 还原） |
-| `app/` | 旧 AIR/AS3 试验实现（已停用，仅供考古） |
-| `docs/` | 历史设计与协议文档（部分为 AIR 时代内容） |
-| `tools/` | 构建、发布、旧 AIR 打包脚本 |
+| `docs/08-boss-order-integration.md` | Boss 下单/充值接入说明 |
+| `tools/` | 构建、发布脚本 |
 
 ## 构建与安装
 
@@ -191,7 +197,6 @@ adb shell am broadcast -a com.betterddt.SIM --es sim batteryreset   # 重置省�
 - 第三方客户端，存在账号风险；请自行评估并遵守游戏服务条款。
 - 语音模型 239MB：Git LFS 单版本可用，但多次提交不同模型会累计 LFS 存储/流量。
 - 在悬浮小窗点右上角「X」会关闭任务并退出游戏；想继续玩请点小窗回到 App。
-- `app/`（AIR）与 `docs/` 中部分内容为历史方案，已被 `app-android/` 取代。
 
 ## 免责声明
 
