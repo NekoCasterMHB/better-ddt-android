@@ -1,0 +1,43 @@
+# 账号/凭据，严禁提交
+app/src/com/betterddt/mobile/M0TestAccount.as
+tools/*.keystore
+app/build/
+app/android/NativeBridge/build/
+
+# 新架构
+app-android/build/
+app-android/src/com/betterddt/mobile/LocalAccounts.java
+third_party/ruffle-src/
+third_party/ruffle*/
+third_party/ruffle-web*.zip
+
+# ===== 本地凭据 / 签名（严禁提交）=====
+tools/env.bat
+tools/keystore.properties
+tools/*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+
+# ===== 本地编辑器 / AI 工具状态 =====
+.zcode/
+.idea/
+.vscode/
+.gradle/
+local.properties
+*.iml
+.DS_Store
+Thumbs.db
+
+# ===== 构建 / 发布产物 =====
+*.apk
+*.aab
+*.idsig
+*.log
+**/build/
+**/dist/
+**/node_modules/
+**/target/
+__pycache__/
+*.pyc

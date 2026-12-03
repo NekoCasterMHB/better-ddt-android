@@ -1,0 +1,22 @@
+<?xml version="1.0" ?>
+<swc xmlns="http://www.adobe.com/flash/swccatalog/9">
+    <versions>
+        <swc version="1.2"/>
+        <compiler name="ActionScript Compiler" version="3.2.3" build="0"/>
+    </versions>
+    <features>
+        <feature-script-deps/>
+    </features>
+    <libraries>
+        <library path="library.swf">
+            <script name="com/betterddt/mobile/nativebridge/NativeBridgeLib" mod="1795803205955">
+                <def id="com.betterddt.mobile.nativebridge:NativeBridgeLib"/>
+                <dep id="Object" type="i"/>
+                <dep id="String" type="s"/>
+            </script>
+            <digests>
+                <digest type="SHA-256" signed="false" value="2045ecf86bca93db59a4579f6a96ca15490a0bc14da878beec74e285d13d5169"/>
+            </digests>
+        </library>
+    </libraries>
+</swc>

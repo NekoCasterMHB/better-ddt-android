@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8">
+<script src="/__ruffle/ruffle.js"></script>
+<style>html,body{margin:0;background:#101318}</style></head>
+<body><div id="host" style="width:100vw;height:100vh"></div>
+<script>
+window.RufflePlayer = window.RufflePlayer || {};
+window.RufflePlayer.config = { publicPath: '/__ruffle/', autoplay: 'on', unmuteOverlay: 'hidden', logLevel: 'info' };
+window.addEventListener('load', function () {
+  var r = RufflePlayer.newest().createPlayer();
+  r.style.width = '100%'; r.style.height = '100%';
+  document.getElementById('host').appendChild(r);
+  r.load({ url: 'http://127.0.0.1:' + location.port + '/ziptest.swf' }).catch(function (e) { console.log('test load fail ' + e); });
+});
+</script></body></html>

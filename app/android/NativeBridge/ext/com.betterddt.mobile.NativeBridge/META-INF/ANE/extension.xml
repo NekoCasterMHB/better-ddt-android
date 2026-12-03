@@ -1,0 +1,31 @@
+<extension xmlns="http://ns.adobe.com/air/extension/3.1">
+  <id>com.betterddt.mobile.NativeBridge</id>
+  <versionNumber>0.1.0</versionNumber>
+  <name>NativeBridge</name>
+  <description>HTTP Host-header / SecureStore / Misc</description>
+  <copyright></copyright>
+
+  <platforms>
+    <platform name="Android-ARM">
+      <applicationDeployment>
+        <nativeLibrary>libNativeBridge.jar</nativeLibrary>
+        <initializer>initNativeBridge</initializer>
+        <finalizer>finNativeBridge</finalizer>
+      </applicationDeployment>
+    </platform>
+    <platform name="Android-ARM64">
+      <applicationDeployment>
+        <nativeLibrary>libNativeBridge.jar</nativeLibrary>
+        <initializer>initNativeBridge</initializer>
+        <finalizer>finNativeBridge</finalizer>
+      </applicationDeployment>
+    </platform>
+    <platform name="Android-x86">
+      <applicationDeployment>
+        <nativeLibrary>libNativeBridge.jar</nativeLibrary>
+        <initializer>initNativeBridge</initializer>
+        <finalizer>finNativeBridge</finalizer>
+      </applicationDeployment>
+    </platform>
+  </platforms>
+</extension>

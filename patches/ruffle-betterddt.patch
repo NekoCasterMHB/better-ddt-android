@@ -1,0 +1,334 @@
+diff --git a/core/src/avm2/bytearray.rs b/core/src/avm2/bytearray.rs
+index 235fd7e4..99be9220 100644
+--- a/core/src/avm2/bytearray.rs
++++ b/core/src/avm2/bytearray.rs
+@@ -232,8 +232,17 @@ impl ByteArrayStorage {
+                 decoder.read_to_end(&mut buffer).err().map(|e| e.into())
+             }
+             CompressionAlgorithm::Deflate => {
+-                let mut decoder = DeflateDecoder::new(&*self.bytes);
+-                decoder.read_to_end(&mut buffer).err().map(|e| e.into())
++                // BetterDDT patch: Flash Player's uncompress("deflate") also accepts
++                // zlib-wrapped streams (many games rely on it). Try zlib first, then raw.
++                let mut zdec = ZlibDecoder::new(&*self.bytes);
++                match zdec.read_to_end(&mut buffer) {
++                    Ok(_) => None,
++                    Err(_) => {
++                        buffer.clear();
++                        let mut decoder = DeflateDecoder::new(&*self.bytes);
++                        decoder.read_to_end(&mut buffer).err().map(|e| e.into())
++                    }
++                }
+             }
+             #[cfg(feature = "lzma")]
+             CompressionAlgorithm::Lzma => lzma_rs::lzma_decompress(&mut &*self.bytes, &mut buffer)
+@@ -243,7 +252,17 @@ impl ByteArrayStorage {
+             CompressionAlgorithm::Lzma => Some("Ruffle was not compiled with LZMA support".into()),
+         };
+         if let Some(error) = error {
+-            tracing::warn!("ByteArray.decompress: {}", error);
++            // BetterDDT diag: 打印失败数据的长度与前 16 字节
++            let n = self.bytes.len();
++            let head: Vec<String> = self.bytes.iter().take(16).map(|b| format!("{:02x}", b)).collect();
++            tracing::warn!(
++                "ByteArray.decompress: {} | len={} head={}",
++                error,
++                n,
++                head.join(" ")
++            );
++            // 再打一条纯字符串消息，确保 adapter 只打印 message 时也能看到
++            tracing::warn!("BetterDDT decompress diag: len={} head={}", n, head.join(" "));
+             None
+         } else {
+             Some(buffer)
+diff --git a/core/src/avm2/object/sound_object.rs b/core/src/avm2/object/sound_object.rs
+index c9f50d31..54c4e07c 100644
+--- a/core/src/avm2/object/sound_object.rs
++++ b/core/src/avm2/object/sound_object.rs
+@@ -284,6 +284,7 @@ fn play_queued<'gc>(
+         return false;
+     }
+ 
++    tracing::info!("[ddt-audio] queued play fires sound={:?}", sound);
+     if let Some(instance) = context.start_sound(
+         sound,
+         &queued.sound_info,
+diff --git a/core/src/backend/audio/mixer.rs b/core/src/backend/audio/mixer.rs
+index 67eac572..16e1a583 100644
+--- a/core/src/backend/audio/mixer.rs
++++ b/core/src/backend/audio/mixer.rs
+@@ -605,6 +605,10 @@ impl AudioMixer {
+             .lock()
+             .expect("Cannot be called reentrant");
+         let handle = sound_instances.insert(SoundInstance::new_sound(sound_handle, stream));
++        tracing::info!(
++            "[ddt-audio] start sound={:?} instance={:?} loops={} bytes={}",
++            sound_handle, handle, settings.num_loops, sound.data.len()
++        );
+         Ok(handle)
+     }
+ 
+@@ -633,7 +637,8 @@ impl AudioMixer {
+             .sound_instances
+             .lock()
+             .expect("Cannot be called reentrant");
+-        sound_instances.remove(sound);
++        let found = sound_instances.remove(sound).is_some();
++        tracing::info!("[ddt-audio] stop instance={:?} found={}", sound, found);
+     }
+ 
+     pub fn stop_all_sounds(&mut self) {
+@@ -641,6 +646,7 @@ impl AudioMixer {
+             .sound_instances
+             .lock()
+             .expect("Cannot be called reentrant");
++        tracing::info!("[ddt-audio] stop_all count={}", sound_instances.len());
+         sound_instances.clear();
+     }
+ 
+diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
+index 6e537637..702b687e 100644
+--- a/core/src/display_object/container.rs
++++ b/core/src/display_object/container.rs
+@@ -388,11 +388,21 @@ pub trait TDisplayObjectContainer<'gc>:
+         if removed_from_render_list {
+             if !this.raw_container().is_action_script_3() {
+                 child.avm1_unload(context);
+-            } else if child.object2().is_some() {
+-                //TODO: This is an awful, *awful* hack to deal with the fact
+-                //that unloaded AVM1 clips see their parents, while AVM2 clips
+-                //don't.
+-                child.set_parent(context, None);
++            } else {
++                if child.object2().is_some() {
++                    //TODO: This is an awful, *awful* hack to deal with the fact
++                    //that unloaded AVM1 clips see their parents, while AVM2 clips
++                    //don't.
++                    child.set_parent(context, None);
++                }
++                // AVM2 卸载（Loader.unload / removeChild）时停止该子树的时间轴音频流，
++                // 否则切场景后旧 BGM 会继续播放。
++                if let Some(mc) = child.as_movie_clip() {
++                    mc.stop_audio_stream_tree(context);
++                }
++                context
++                    .audio_manager
++                    .stop_sounds_on_parent_and_children(context.audio, child);
+             }
+ 
+             let this: DisplayObject<'_> = this.into();
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index efde9c2d..60ba8512 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -884,6 +884,18 @@ impl<'gc> MovieClip<'gc> {
+         self.0.stop(context)
+     }
+ 
++    /// Stops timeline audio streams for this clip and all descendants.
++    /// Used when an AVM2 container/Loader content is removed, so the previous
++    /// scene's BGM does not keep playing after a scene switch.
++    pub fn stop_audio_stream_tree(self, context: &mut UpdateContext<'gc>) {
++        self.0.stop_audio_stream(context);
++        for child in self.iter_render_list() {
++            if let Some(mc) = child.as_movie_clip() {
++                mc.stop_audio_stream_tree(context);
++            }
++        }
++    }
++
+     /// Does this clip have a unload handler
+     pub fn has_unload_handler(self) -> bool {
+         self.clip_actions()
+diff --git a/web/packages/core/src/internal/player/inner.tsx b/web/packages/core/src/internal/player/inner.tsx
+index ceaf4749..073ea966 100644
+--- a/web/packages/core/src/internal/player/inner.tsx
++++ b/web/packages/core/src/internal/player/inner.tsx
+@@ -1039,6 +1039,39 @@ export class InnerPlayer {
+         return false;
+     }
+ 
++    /**
++     * BetterDDT: whether a Flash edit-text field currently owns focus.
++     */
++    ddtHasEditFocus(): boolean {
++        if (this.instance) {
++            return this.instance.has_edit_focus();
++        }
++        return false;
++    }
++
++    /**
++     * BetterDDT: advance the player from the native background ticker.
++     */
++    ddtTickForBackground(timestamp: number): void {
++        this.instance?.tick_for_background(timestamp);
++    }
++
++    /**
++     * BetterDDT: suspend/resume the player's AudioContext.
++     */
++    ddtAudioSet(on: boolean): boolean {
++        const ctx = this.instance?.audio_context();
++        if (!ctx) {
++            return false;
++        }
++        if (on) {
++            void ctx.resume();
++        } else {
++            void ctx.suspend();
++        }
++        return true;
++    }
++
+     /**
+      * Returns the master volume of the player.
+      *
+diff --git a/web/packages/core/src/internal/player/ruffle-player-element.tsx b/web/packages/core/src/internal/player/ruffle-player-element.tsx
+index d56523aa..086243bb 100644
+--- a/web/packages/core/src/internal/player/ruffle-player-element.tsx
++++ b/web/packages/core/src/internal/player/ruffle-player-element.tsx
+@@ -78,6 +78,21 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
+         return this.#inner.loadedConfig ?? null;
+     }
+ 
++    /** BetterDDT: expose Flash edit-text focus to injected page scripts. */
++    get ddtEditFocus(): boolean {
++        return this.#inner.ddtHasEditFocus();
++    }
++
++    /** BetterDDT: native background ticker entry. */
++    ddtTickForBackground(timestamp: number): void {
++        this.#inner.ddtTickForBackground(timestamp);
++    }
++
++    /** BetterDDT: suspend/resume AudioContext for inactive tabs. */
++    ddtAudioSet(on: boolean): boolean {
++        return this.#inner.ddtAudioSet(on);
++    }
++
+     connectedCallback(): void {
+         this.#inner.updateStyles();
+     }
+diff --git a/web/src/lib.rs b/web/src/lib.rs
+index b2e5d037..c7c831c5 100644
+--- a/web/src/lib.rs
++++ b/web/src/lib.rs
+@@ -352,7 +352,9 @@ impl RuffleHandle {
+     /// Ticks the game core once. Intended to be called from a Web Worker loop
+     /// after calling `enable_background_tick_mode`.
+     pub fn tick_for_background(&self, timestamp: f64) {
+-        self.tick(timestamp);
++        // BetterDDT: background tabs only need game logic; rendering every tick
++        // burns CPU/GPU and makes the foreground tab stutter after tab switches.
++        self.tick(timestamp, false);
+     }
+ 
+     pub fn has_focus(&self) -> bool {
+@@ -360,6 +362,17 @@ impl RuffleHandle {
+             .unwrap_or_default()
+     }
+ 
++    /// Whether a Flash edit text (chat input) currently has focus.
++    /// Used by the mobile shell to decide if it must press Enter to open chat first.
++    pub fn has_edit_focus(&self) -> bool {
++        self.with_core_mut(|core| {
++            core.mutate_with_update_context(|context| {
++                context.focus_tracker.get_as_edit_text().is_some()
++            })
++        })
++        .unwrap_or_default()
++    }
++
+     pub fn volume(&self) -> f32 {
+         self.with_core(|core| core.volume()).unwrap_or_default()
+     }
+@@ -594,7 +607,7 @@ impl RuffleHandle {
+         // Create the animation frame closure.
+         ruffle.with_instance_mut(|instance| {
+             instance.animation_handler = Some(Closure::new(move |timestamp| {
+-                ruffle.tick(timestamp);
++                ruffle.tick(timestamp, true);
+             }));
+ 
+             // Create mouse move handler.
+@@ -894,7 +907,7 @@ impl RuffleHandle {
+         })?;
+ 
+         // Set initial timestamp and do initial tick to start animation loop.
+-        ruffle.tick(0.0);
++        ruffle.tick(0.0, true);
+ 
+         Ok(ruffle)
+     }
+@@ -1119,7 +1132,7 @@ impl RuffleHandle {
+         ret
+     }
+ 
+-    fn tick(self, timestamp: f64) {
++    fn tick(self, timestamp: f64, allow_render: bool) {
+         let mut dt = 0.0;
+         let mut new_dimensions = None;
+         let mut gamepad_button_events = Vec::new();
+@@ -1246,7 +1259,10 @@ impl RuffleHandle {
+             core.tick(FloatDuration::from_millis(dt));
+ 
+             // Render if the core signals a new frame, or if we resized.
+-            if core.needs_render() || new_dimensions.is_some() {
++            // BetterDDT: background ticks skip rendering unless the canvas was resized.
++            if (allow_render || new_dimensions.is_some())
++                && (core.needs_render() || new_dimensions.is_some())
++            {
+                 core.render();
+             }
+         });
+diff --git a/web/src/navigator.rs b/web/src/navigator.rs
+index 8438d174..b26d6f77 100644
+--- a/web/src/navigator.rs
++++ b/web/src/navigator.rs
+@@ -501,11 +501,20 @@ impl NavigatorBackend for WebNavigatorBackend {
+         receiver: Receiver<Vec<u8>>,
+         sender: Sender<SocketAction>,
+     ) {
+-        let Some(proxy) = self
++        // BetterDDT patch: support wildcard socket proxies (host == "*"), and forward the
++        // real target host/port to the proxy via query parameters.
++        let exact = self
+             .socket_proxies
+             .iter()
+-            .find(|x| x.host == host && x.port == port)
+-        else {
++            .find(|x| x.host == host && x.port == port);
++        let wildcard = if exact.is_none() {
++            self.socket_proxies
++                .iter()
++                .find(|x| x.host == "*" && (x.port == port || x.port == 0))
++        } else {
++            None
++        };
++        let Some(proxy) = exact.or(wildcard) else {
+             tracing::warn!("Missing WebSocket proxy for host {}, port {}", host, port);
+             sender
+                 .try_send(SocketAction::Connect(handle, ConnectionState::Failed))
+@@ -513,9 +522,19 @@ impl NavigatorBackend for WebNavigatorBackend {
+             return;
+         };
+ 
+-        tracing::info!("Connecting to {}", proxy.proxy_url);
++        let proxy_url = if proxy.host == "*" {
++            let sep = if proxy.proxy_url.contains('?') { '&' } else { '?' };
++            format!(
++                "{}{}host={}&port={}",
++                proxy.proxy_url, sep, host, port
++            )
++        } else {
++            proxy.proxy_url.clone()
++        };
++
++        tracing::info!("Connecting to {}", proxy_url);
+ 
+-        let ws = match WebSocket::open(&proxy.proxy_url) {
++        let ws = match WebSocket::open(&proxy_url) {
+             Ok(x) => x,
+             Err(e) => {
+                 tracing::error!("Failed to create WebSocket, reason {:?}", e);
