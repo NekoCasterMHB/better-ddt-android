@@ -9,14 +9,24 @@
 
 <https://ddt-update.orange-trees.com/android/download/latest>
 
-- 当前版本：**1.0.1**（APK 约 283MB，内置 SenseVoice 语音模型）
+- 当前版本：**1.0.4**（APK 约 57MB；不内置语音模型，首次使用语音时在 App 内下载）
 - 版本检测 / 更新说明：<https://ddt-update.orange-trees.com/android/version>
+
+## 电脑版（Windows）
+
+同系列桌面客户端 **Better DDT Desktop**（C# + CefSharp，多开免手切 / 老板键 / 屏距计算 / 力度帮打）：
+
+| 渠道 | 链接 |
+|---|---|
+| 固定直链（始终最新，单文件版） | <https://ddt-update.orange-trees.com/latest> |
+| GitHub Releases（便携包 / 历史版本） | <https://github.com/NekoCasterMHB/better-ddt-desktop/releases> |
+| 项目主页 / 源码 | <https://github.com/NekoCasterMHB/better-ddt-desktop> |
 
 > 早期 HARMAN AIR 方案（ANE 不可用、无法执行运行时字节码 eval）已被证伪并删除；当前主线是 `app-android/` 的 WebView + Ruffle 实现。
 
-## 当前状态（2026-12-03）
+## 当前状态（2026-12-05）
 
-- 版本 **1.0.1**（versionCode 2），APK 约 **283MB**（内置 239MB SenseVoice 模型）；
+- 版本 **1.0.4**（versionCode 5），发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
 - 已发布到 Cloudflare R2，版本检测：`https://ddt-update.orange-trees.com/android/version`；
 - 主力机型：小米 24122RKC7C（Android 17，横屏 2400×1080），多开 3–4 个账号稳定；
 - 游戏画面、点击、键盘输入、聊天、BGM、Socket 登录/战斗均已跑通。
@@ -51,8 +61,9 @@ python tools/build_app.py
 D:\workspace\_tools\bddt-env\android\platform-tools\adb.exe install -r D:\workspace\better-ddt-android\app-android\build\BetterDDT.apk
 ```
 
-语音模型已打进 APK；源码仓库里 239MB 的 `model.int8.onnx` 使用 **Git LFS** 存储
-（`.gitattributes`）。不通过 LFS 拉取时，可在设置 → 语音设置里点「下载语音模型」补齐。
+发版 APK **不内置语音模型**：首次使用语音时在 设置 → 语音设置 里点「下载语音模型」。
+源码仓库里 239MB 的 `model.int8.onnx` 使用 **Git LFS** 存储（`.gitattributes`）；
+调试打包想内置模型时，`python tools/build_app.py --keep-model`（或 `tools/release.py --keep-model`）。
 
 ## 已实现功能
 
@@ -102,7 +113,7 @@ D:\workspace\_tools\bddt-env\android\platform-tools\adb.exe install -r D:\worksp
 - 左下角麦克风：按住说话、松开识别；遮罩内显示「讲话中...」+ 三格信号音量（0–30），上滑 90dp 取消。
 - 识别结果直接在遮罩内显示，「发送 / 取消」；发送时先确认/获取 Flash 聊天框焦点，再逐字符注入并回车发送。
 - 引擎：sherpa-onnx + SenseVoiceSmall int8（中/英/日/韩/粤，带标点），完全离线；模型就绪后热识别约 144ms。
-- 模型 239MB 随 APK 内置，首次识别自动解压到私有目录；设置 → 语音设置保留「下载/重新下载语音模型」。
+- 发版包不含模型；设置 → 语音设置里「下载语音模型」后首次识别自动解压到私有目录，可重下/移除。
 - 「启用语音输入」与「屏蔽游戏输入法」是两个独立开关：
   - 语音开关只控制麦克风显示与语音识别；
   - 屏蔽输入法开启后点游戏聊天框不弹键盘（适合纯语音），关闭则恢复手动打字。
@@ -162,7 +173,7 @@ D:\workspace\_tools\bddt-env\android\platform-tools\adb.exe install -r D:\worksp
 ## 发布更新
 
 ```bash
-python tools/publish_update.py --version 1.0.1 --notes "更新说明"
+python tools/release.py --notes "更新说明"
 ```
 
 流程：按 60MB 分片调用 Worker 的 `/android/mpu/init|part|complete` 写入 R2

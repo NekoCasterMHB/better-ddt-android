@@ -248,7 +248,7 @@ public class MainActivity extends Activity implements GameTab.Host
                 if (t != null)
                 {
                     toast("模拟：" + t.account.user + " 轮到你出手");
-                    onTabTurn(t);
+                    onTabTurn(t, true);
                 }
             }
             else if ("remoteon".equals(sim))
@@ -973,7 +973,60 @@ public class MainActivity extends Activity implements GameTab.Host
         legal.setPadding(0, dp(14), 0, 0);
         box.addView(legal);
 
+        Button checkUpdate = new Button(this);
+        checkUpdate.setText("检测更新");
+        checkUpdate.setOnClickListener(v -> UpdateChecker.checkManually(this));
+        box.addView(checkUpdate);
+
+        TextView repo = linkText("开源地址：github.com/NekoCasterMHB/better-ddt-android",
+            "https://github.com/NekoCasterMHB/better-ddt-android");
+        box.addView(repo);
+
+        // 同系列电脑版（Windows）
+        TextView pcTitle = new TextView(this);
+        pcTitle.setText("电脑版（Windows）");
+        pcTitle.setTextColor(C_TEXT);
+        pcTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        pcTitle.setTextSize(15);
+        pcTitle.setPadding(0, dp(16), 0, dp(2));
+        box.addView(pcTitle);
+
+        TextView pcDesc = new TextView(this);
+        pcDesc.setText("Better DDT Desktop：C# + CefSharp 客户端，多开免手切、老板键、"
+            + "屏距计算 / 力度帮打 / 备忘录。");
+        pcDesc.setTextColor(0xFFB8C6DA);
+        pcDesc.setTextSize(12);
+        pcDesc.setLineSpacing(dp(2), 1f);
+        box.addView(pcDesc);
+
+        box.addView(linkText("电脑版下载：ddt-update.orange-trees.com/latest",
+            "https://ddt-update.orange-trees.com/latest"));
+        box.addView(linkText("GitHub Releases（便携包 / 历史版本）",
+            "https://github.com/NekoCasterMHB/better-ddt-desktop/releases"));
+        box.addView(linkText("电脑版项目主页：github.com/NekoCasterMHB/better-ddt-desktop",
+            "https://github.com/NekoCasterMHB/better-ddt-desktop"));
+
         return box;
+    }
+
+    /** 关于页里的可点击链接（蓝色小字） */
+    private TextView linkText(String label, final String url)
+    {
+        TextView v = new TextView(this);
+        v.setText(label);
+        v.setTextColor(0xFF7FB2FF);
+        v.setTextSize(12);
+        v.setPadding(0, dp(8), 0, 0);
+        v.setOnClickListener(x ->
+        {
+            try
+            {
+                startActivity(new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            }
+            catch (Exception ignored) {}
+        });
+        return v;
     }
 
     private String appVersion()
@@ -2170,6 +2223,10 @@ public class MainActivity extends Activity implements GameTab.Host
         addBattleView("left", battleArrowButton("◀", "ArrowLeft"), dp(68), dp(84));
         addBattleView("right", battleArrowButton("▶", "ArrowRight"), dp(68), dp(84));
 
+        // 上下方向键常驻（此前只在列表收起时添加，展开后消失，像“没显示”）
+        addBattleView("up", battleArrowButton("▲", "ArrowUp"), dp(72), dp(64));
+        addBattleView("down", battleArrowButton("▼", "ArrowDown"), dp(72), dp(64));
+
         if (!movesOpen)
         {
             addBattleView("plane", battleImageButton("ui/plane_button.png", 'f', "飞机"),
@@ -2177,8 +2234,6 @@ public class MainActivity extends Activity implements GameTab.Host
             addBattleView("ultimate", battleImageButton("ui/ultimate_button.png", 'b', "必杀"),
                 dp(72), dp(84));
             addBattleView("fire", new FireButtonView(this), dp(84), dp(84));
-            addBattleView("up", battleArrowButton("▲", "ArrowUp"), dp(72), dp(64));
-            addBattleView("down", battleArrowButton("▼", "ArrowDown"), dp(72), dp(64));
             for (CustomBtn cb : battleCustom) addBattleCustomView(cb);
         }
 
@@ -3187,7 +3242,9 @@ public class MainActivity extends Activity implements GameTab.Host
         }
         final String digits = seq == null ? "" : seq.replaceAll("[^0-9]", "");
         if (digits.isEmpty()) return;
-        // 选完出招自动收起列表，恢复上下方向键
+        // 选完出招自动收起列表，恢复上下方向键；本回合不再自动展开
+        GameTab moveTab = activeTabId == null ? null : tabs.get(activeTabId);
+        if (moveTab != null) moveTab.autoExpandDone = true;
         if (movesOpen)
         {
             movesOpen = false;
@@ -4224,15 +4281,30 @@ public class MainActivity extends Activity implements GameTab.Host
         if (bootTabId != null && !bootTabId.equals(id)) hideBootOverlay();
         // 当前若在工作台，先切回游戏视图（回合切换时也会走到这里）
         if (gameArea == null) buildGameViews();
+        boolean resumedNow = false;
         for (Map.Entry<String, GameTab> e : tabs.entrySet())
         {
             boolean on = e.getKey().equals(id);
-            e.getValue().webView.setVisibility(on ? View.VISIBLE : View.GONE);
-            if (on) e.getValue().onResume();
-            else e.getValue().onPause();
+            GameTab gt = e.getValue();
+            gt.webView.setVisibility(on ? View.VISIBLE : View.GONE);
+            if (on)
+            {
+                // 已是前台就不重复 resume：回合信号会频繁重复激活同一标签，
+                // 重复 resume 会反复重置 rAF / 重放音频，造成抖动
+                if (!gt.isForeground())
+                {
+                    gt.onResume();
+                    resumedNow = true;
+                }
+            }
+            else if (gt.isForeground())
+            {
+                gt.onPause();
+            }
         }
         activeTabId = id;
-        target.setFitMode("contain");
+        // 只有真正发生了可见性切换才重设 fit，避免回合信号堆积 evaluateJavascript
+        if (!wasActive || resumedNow) target.setFitMode("contain");
         for (Map.Entry<String, GameTab> e : tabs.entrySet())
         {
             GameTab gt = e.getValue();
@@ -4572,12 +4644,13 @@ public class MainActivity extends Activity implements GameTab.Host
     }
 
     @Override
-    public void onTabTurn(GameTab tab)
+    public void onTabTurn(GameTab tab, boolean freshTurn)
     {
         log("turn", "signal from " + tab.account.user + " autoPass=" + tab.autoPass
-            + " autoSwitch=" + store.autoSwitchOnTurn());
+            + " autoSwitch=" + store.autoSwitchOnTurn() + " fresh=" + freshTurn);
         ui.post(() ->
         {
+            if (freshTurn) tab.autoExpandDone = false;
             if ("pass".equals(tab.turnAction))
             {
                 // 静默发送 P，不打扰；1.2s 内重复的回合信号只发一次
@@ -4599,11 +4672,19 @@ public class MainActivity extends Activity implements GameTab.Host
             activateTab(tab.account.id, true);
             // 回合开始：右侧栏切换成战斗仪表盘（已在该模式则不重建，避免打断长按）
             if (!battleMode) buildBattleRail();
-            // 自动展开快捷出招列表
-            if (store.autoExpandMoves() && !movesOpen)
+            // 自动展开快捷出招列表：一回合只展开一次，出手后不再重复展开
+            if (store.autoExpandMoves())
             {
-                movesOpen = true;
-                buildBattleRail();
+                if (!movesOpen && !tab.autoExpandDone)
+                {
+                    movesOpen = true;
+                    tab.autoExpandDone = true;
+                    buildBattleRail();
+                }
+                else
+                {
+                    tab.autoExpandDone = true;
+                }
             }
             log("ui", "turn->battle rail active=" + activeTabId + " rail=" + (rightRail != null)
                 + " children=" + (rightRail == null ? -1 : rightRail.getChildCount())

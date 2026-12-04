@@ -82,6 +82,18 @@ public class UpdateChecker
 
     public static void checkOnLaunch(final Activity activity)
     {
+        check(activity, false);
+    }
+
+    /** 设置 → 关于 里的「检测更新」：无论有没有新版都给明确反馈 */
+    public static void checkManually(final Activity activity)
+    {
+        Toast.makeText(activity, "正在检查更新…", Toast.LENGTH_SHORT).show();
+        check(activity, true);
+    }
+
+    private static void check(final Activity activity, final boolean manual)
+    {
         final String current = versionName(activity);
         new Thread(() ->
         {
@@ -89,12 +101,20 @@ public class UpdateChecker
             {
                 JSONObject j = getJson(API, current);
                 String latest = j.optString("version", "").replaceFirst("^[vV]", "").trim();
-                if (latest.isEmpty()) return;
+                if (latest.isEmpty())
+                {
+                    if (manual) toast(activity, "没有可用的版本信息");
+                    return;
+                }
                 String notes = j.optString("notes", "");
                 String url = j.optString("url", "");
                 int cmp = compare(latest, current);
                 Log.i(TAG, "latest=" + latest + " current=" + current + " cmp=" + cmp);
-                if (cmp <= 0) return;
+                if (cmp <= 0)
+                {
+                    if (manual) toast(activity, "已是最新版本 v" + current);
+                    return;
+                }
                 if (url.isEmpty()) url = DOWNLOAD_BASE + latest;
                 final String fu = url;
                 final String fv = latest;
@@ -104,8 +124,18 @@ public class UpdateChecker
             catch (Throwable t)
             {
                 Log.i(TAG, "check failed: " + t);
+                if (manual) toast(activity, "检查更新失败：" + t);
             }
         }, "update-check").start();
+    }
+
+    private static void toast(final Activity activity, final String msg)
+    {
+        activity.runOnUiThread(() ->
+        {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
+        });
     }
 
     private static void prompt(final Activity activity, String version, String notes, final String url)

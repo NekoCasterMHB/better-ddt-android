@@ -52,7 +52,7 @@ public class GameTab
     {
         int gatewayPort();
 
-        void onTabTurn(GameTab tab);
+        void onTabTurn(GameTab tab, boolean freshTurn);
 
         void log(String tag, String msg);
     }
@@ -61,6 +61,9 @@ public class GameTab
     public final WebView webView;
     public volatile boolean autoPass;
     public volatile boolean muted;
+    /** 目标音量/音频开关：页面未就绪时先记住，onPageFinished 后重放 */
+    private volatile float desiredVolume = 1f;
+    private volatile boolean desiredAudioOn = true;
     public volatile String turnAction = "switch";
     public volatile long lastTurnAt = 0;
     public volatile long lastPassAt = 0;
@@ -69,11 +72,16 @@ public class GameTab
     public volatile String lastTitle = "";
     private volatile String fitMode = "contain";
     private volatile boolean blockIme = true;
+    /** 是否处于前台运行态（由 activateTab / showLauncher 维护，避免重复 pause/resume） */
+    private volatile boolean foreground;
     public volatile int[] pickedPoint;
 
     private final Host host;
     private final Context ctx;
     private boolean turnLatched;
+    /** 本回合是否已经自动展开过出招列表（新回合重置） */
+    public boolean autoExpandDone;
+    private long turnUnlatchedAt;
     private volatile boolean loaded;
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -108,6 +116,9 @@ public class GameTab
             {
                 applyImeBlock();
                 setFitMode(fitMode);
+                applyAudioPrefs();
+                view.postDelayed(GameTab.this::applyAudioPrefs, 1200);
+                view.postDelayed(GameTab.this::applyAudioPrefs, 3500);
             }
         });
         webView.setWebChromeClient(new WebChromeClient()
@@ -174,13 +185,20 @@ public class GameTab
         boolean turnTitle = t.contains("轮到你") || t.contains("出手了") || t.contains("手了") || t.equals("了");
         if (!turnTitle)
         {
-            if (turnLatched) turnLatched = false;
+            if (turnLatched)
+            {
+                turnLatched = false;
+                turnUnlatchedAt = System.currentTimeMillis();
+            }
             return;
         }
         if (turnLatched) return;
         turnLatched = true;
         lastTurnAt = System.currentTimeMillis();
-        host.onTabTurn(this);
+        // 标题离开「轮到你」超过 1.5s 再回来，才算新的一回合，避免战斗中标题闪烁导致重复展开
+        boolean fresh = turnUnlatchedAt == 0
+            || System.currentTimeMillis() - turnUnlatchedAt >= 1500;
+        host.onTabTurn(this, fresh);
     }
 
     /** 自动托管：向本标签的 Ruffle 派发一次 P 键
@@ -426,10 +444,23 @@ public class GameTab
     /** 0=静音，1=正常；其余标签静音，只播当前标签 */
     public void setVolume(float v)
     {
-        String js = "(function(){try{var p=document.querySelector('ruffle-player');"
-            + "if(!p)return 'no-player';p.volume=" + v + ";return String(p.volume);"
-            + "}catch(e){return 'err '+e}})()";
-        webView.evaluateJavascript(js, null);
+        desiredVolume = v;
+        // 交给页面记住目标音量：播放器没就绪时会自动重试，避免后台标签漏音
+        String js = "(function(){try{return window.__ddtSetVolume?window.__ddtSetVolume("
+            + v + "):'no-hook';}catch(e){return 'err '+e}})()";
+        webView.evaluateJavascript(js, v2 -> host.log("audio", account.user + " vol " + v + " " + v2));
+    }
+
+    /** 页面加载完成后重放目标音量/音频开关（后台标签创建时可能还没 ruffle-player） */
+    private void applyAudioPrefs()
+    {
+        String js = "(function(){try{"
+            + "if(window.__ddtSetVolume)window.__ddtSetVolume(" + desiredVolume + ");"
+            + "if(window.__ddtAudioSet)window.__ddtAudioSet(" + desiredAudioOn + ");"
+            + "return 'ok';}catch(e){return 'err '+e}})()";
+        webView.evaluateJavascript(js,
+            v -> host.log("audio", account.user + " prefs vol=" + desiredVolume
+                + " on=" + desiredAudioOn + " -> " + v));
     }
 
     /** 屏蔽游戏输入法：开关只影响页面里 focus 隐藏输入框的行为，不碰 Flash 内部焦点 */
@@ -474,12 +505,21 @@ public class GameTab
         resumeNow();
     }
 
+    /** 是否已经在前台运行（activateTab 用它跳过重复的 pause/resume） */
+    public boolean isForeground()
+    {
+        return foreground;
+    }
+
     /** 强制恢复渲染循环（切标签、退出 PiP、回到前台都走这里） */
     public void resumeNow()
     {
+        foreground = true;
         stopBackgroundTick();
         webView.onResume();
         String js = "window.__ddtResume&&window.__ddtResume()";
+        desiredAudioOn = true;
+        applyAudioPrefs();
         webView.evaluateJavascript(js, v -> host.log("resume", account.user + " " + v));
         // 页面从隐藏切回可见/重新挂载有延迟，补两次确保播放/音频恢复。
         // __ddtResume 内部是「取消挂起的帧 + 重新请求一帧」的幂等重置，
@@ -492,11 +532,14 @@ public class GameTab
     /** 非当前标签：冻结渲染/定时器，改用 Java 侧每 100ms 手动 tick，保持游戏逻辑同步 */
     public void onPause()
     {
+        foreground = false;
         stopRenderWatch();
         host.log("pause", account.user);
         // 不能调用 webView.onPause()：它会把页面里的音频/媒体一起挂起。
-        // 挂起后音频时钟停走、音效实例冻结，切回来时积压的音效一起补播 → 音效错乱。
-        // 隐藏标签由 GONE + 取消 rAF 停渲染，音频继续跑但音量为 0（静音不暂停）。
+        // 隐藏标签只靠 volume=0 静音，**不挂起 AudioContext**：
+        // 挂起后混音时钟停走，切回标签时缓冲里还是旧的场景 BGM，
+        // 进战斗后会先听到大厅音乐、过一会儿才被新场景顶掉。
+        // 音量 0 会随页面就绪重放（applyAudioPrefs），后台标签不会漏音。
         setVolume(0f);
         // __ddtPause 会先让 Ruffle 退出 rAF 模式（取消挂起的 animation frame），
         // 之后 tick_for_background 才不会再 queue 新的 rAF —— 否则切回标签时
@@ -715,8 +758,10 @@ public class GameTab
         @JavascriptInterface
         public void onTurn()
         {
-            lastTurnAt = System.currentTimeMillis();
-            host.onTabTurn(GameTab.this);
+            // 兼容旧页面：回合判定统一走 handleTitle 的锁存去重。
+            // 直接 host.onTabTurn(this, true) 会绕过 turnLatched —— 标题轮播时
+            // 每 500ms 都会重复触发一次 activateTab（全标签 pause/resume 抖动）。
+            handleTitle(lastTitle);
         }
 
         @JavascriptInterface

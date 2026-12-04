@@ -204,21 +204,51 @@
     });
   })();
 
-  // 音频生命周期：非当前标签挂起 AudioContext，省掉无谓的混音/解码
-  window.__ddtAudioSet = function (on) {
+  // 音频生命周期：记住"想要的音量/开关"，等 ruffle-player 就绪后再应用。
+  // 多开时标签可能在页面还没加载完就被切到后台，直接 p.volume=0 会拿到 no-player，
+  // 之后再加载就按默认音量放音（后台大厅 BGM 泄漏），所以这里必须延迟重试。
+  window.__ddtWantedVolume = 1;
+  window.__ddtWantedAudio = true;
+
+  function ddtApplyAudio() {
     try {
       var p = document.querySelector('ruffle-player');
-      if (p && typeof p.ddtAudioSet === 'function') {
-        return p.ddtAudioSet(!!on) ? 'ok' : 'no-audio';
-      }
-      var inst = p && p.instance;
-      var ctx = inst && inst.audio_context && inst.audio_context();
-      if (!ctx) return 'no-audio';
-      if (on) ctx.resume(); else ctx.suspend();
-      return 'ok';
+      if (!p) return false;
+      // 不要用 p.instance 做门槛：这个构建里 instance 不一定是公开属性，
+      // 否则会一直返回 pending，AudioContext 永远挂不起来。
+      try { p.volume = window.__ddtWantedVolume; } catch (e) {}
+      // 不挂起 AudioContext，只靠音量静音（后台标签 volume=0）。
+      // 挂起会让后台标签的音频时钟停走：切回标签/进战斗时，缓冲里还是旧的
+      // 大厅 BGM，要等旧音频放完才轮到新场景音乐，听起来就是“进对战还在放大厅音乐”。
+      // 这里总是 resume()，保证混音时钟一直在走；静音交给 __ddtSetVolume(0)。
+      try {
+        if (typeof p.ddtAudioSet === 'function') p.ddtAudioSet(true);
+      } catch (e) {}
+      return true;
     } catch (e) {
-      return 'err ' + e;
+      return false;
     }
+  }
+
+  var ddtAudioPoll = setInterval(function () {
+    if (ddtApplyAudio()) { clearInterval(ddtAudioPoll); ddtAudioPoll = null; }
+  }, 300);
+  setTimeout(function () {
+    if (ddtAudioPoll) { clearInterval(ddtAudioPoll); ddtAudioPoll = null; }
+  }, 60000);
+
+  window.__ddtSetVolume = function (v) {
+    window.__ddtWantedVolume = +v;
+    ddtApplyAudio();
+    return 'ok';
+  };
+
+  window.__ddtAudioSet = function (on) {
+    // 只记录偏好，不再挂起/恢复 AudioContext：
+    // 挂起会让后台标签的混音时钟停走，切回来时先放旧的场景音频。
+    // 后台标签一律靠 __ddtSetVolume(0) 静音，音频时钟保持运行。
+    window.__ddtWantedAudio = !!on;
+    return ddtApplyAudio() ? 'ok' : 'pending';
   };
 
   // ---- 上下滑动 = 鼠标滚轮（战斗界面以外）----
@@ -354,7 +384,7 @@
       var p = document.querySelector('ruffle-player');
       if (!p) return 'no-player';
       try { if (typeof p.play === 'function') p.play(); } catch (e) {}
-      if (typeof p.ddtAudioSet === 'function') p.ddtAudioSet(true);
+      if (window.__ddtAudioSet) window.__ddtAudioSet(true);
       if (typeof p.ddtRestartLoop === 'function') p.ddtRestartLoop();
       // 让页面按当前视口重算舞台缩放；不要伪造 visibilitychange——
       // 它会让 Ruffle 按 document.hidden 的真实值再 pause/play 一次，容易打架。
@@ -640,17 +670,29 @@
     return n;
   }
 
+  // 标题/回合检测：不再每 500ms 轮询 document.title。
+  // 用 MutationObserver 监听 <head>（覆盖 <title> 文本变化与整个 title 元素被替换），
+  // 标题一变化就立即回调；5s 一次的低频检查只作为 observer 失效时的兜底。
+  // 回合判定/去重放在 Java 的 handleTitle（turnLatched），这里只上报标题。
   function installTitleWatcher() {
     var last = '';
-    setInterval(function () {
+    function check() {
       var t = document.title || '';
       if (t === last) return;
       last = t;
       try { if (window.DDTNative && DDTNative.onTitle) DDTNative.onTitle(t); } catch (e) {}
-      if (/轮到你|出手了|手了/.test(t) || t.trim() === '了') {
-        try { if (window.DDTNative && DDTNative.onTurn) DDTNative.onTurn(); } catch (e) {}
+    }
+    try {
+      var rootEl = document.head || document.documentElement;
+      if (rootEl && window.MutationObserver) {
+        new MutationObserver(check).observe(rootEl, {
+          childList: true,
+          subtree: true,
+          characterData: true
+        });
       }
-    }, 500);
+    } catch (e) {}
+    setInterval(check, 5000);
   }
 
   function installInputDiag() {
