@@ -1740,6 +1740,10 @@ public class MainActivity extends Activity implements GameTab.Host
             battleLayer.setVisibility(View.GONE);
         }
         battleViews.clear();
+        // 退出战斗 UI：恢复左栏的语音/键盘按钮
+        if (micButton != null)
+            micButton.setVisibility(store.voiceEnabled() ? View.VISIBLE : View.GONE);
+        if (keyboardButton != null) keyboardButton.setVisibility(View.VISIBLE);
         applyPipChrome();
     }
 
@@ -1875,9 +1879,9 @@ public class MainActivity extends Activity implements GameTab.Host
         int fireY = H - dp(56);
         int ultY = H - dp(152);
         int planeY = H - dp(244);
-        // 原版左栏底部：麦克风 52dp + 上下键 64dp
-        int downY = H - dp(98);
-        int upY = H - dp(166);
+        // 战斗/回合时左栏的语音、键盘按钮会隐藏，上下方向键直接贴底部
+        int downY = H - dp(40);
+        int upY = H - dp(108);
         // 原版两侧方向键：左右各 24dp 边距、底部 22dp
         int sideY = H - dp(64);
 
@@ -1908,8 +1912,8 @@ public class MainActivity extends Activity implements GameTab.Host
     {
         battlePos.clear();
         battleCustom.clear();
-        // v2：内置按钮恢复为按真实布局计算的默认位置（丢弃旧版估算坐标，自定义按钮保留）
-        if (store.battleUiLayoutVer() < 2)
+        // v3：左栏语音/键盘按钮变高，上下方向键默认位置上移，丢弃旧的内置位置（自定义按钮保留）
+        if (store.battleUiLayoutVer() < 3)
         {
             try
             {
@@ -1918,7 +1922,7 @@ public class MainActivity extends Activity implements GameTab.Host
                 store.setBattleUiLayout(old.toString());
             }
             catch (Exception ignored) {}
-            store.setBattleUiLayoutVer(2);
+            store.setBattleUiLayoutVer(3);
         }
         try
         {
@@ -2153,6 +2157,9 @@ public class MainActivity extends Activity implements GameTab.Host
         GameTab active = activeTabId == null ? null : tabs.get(activeTabId);
         if (active != null) active.setBattleMode(true);
         setArrowsVisible(false);
+        // 回合/战斗 UI 下隐藏左栏语音与键盘按钮，把底部让给上下方向键
+        if (micButton != null) micButton.setVisibility(View.GONE);
+        if (keyboardButton != null) keyboardButton.setVisibility(View.GONE);
         rightRail.removeAllViews();
         rightRail.setVisibility(View.VISIBLE);
 
@@ -2356,18 +2363,7 @@ public class MainActivity extends Activity implements GameTab.Host
         left.addView(spacer, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView mic = new TextView(this);
-        mic.setText("语音");
-        mic.setTextColor(Color.WHITE);
-        mic.setTextSize(12);
-        mic.setGravity(Gravity.CENTER);
-        GradientDrawable micBg = new GradientDrawable();
-        micBg.setCornerRadius(dp(26));
-        micBg.setColor(0xCC101318);
-        micBg.setStroke(dp(1), 0x33FFFFFF);
-        mic.setBackground(micBg);
-        left.addView(mic, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        // 战斗 UI 下不显示语音/键盘按钮（方向键贴底），编辑页左栏保持底部留空即可
 
         // 中间：战斗截图居中显示（保持比例，不拉伸）
         FrameLayout center = new FrameLayout(this);
