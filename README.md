@@ -3,13 +3,16 @@
 弹弹堂（7road / 4399 / 7k7k）第三方安卓客户端。技术路线为 **WebView + 自编译 Ruffle 0.8.0 + 本地 HTTP/WS 网关**，
 在手机上直接运行原版 Flash 游戏，支持多开、回合托管、语音输入与战斗 UI 自定义。
 
+<p align="center">
+  <img src="docs/images/android-promo.png" alt="弹弹堂网页版 · 手机端" width="420">
+</p>
+
 ## 下载最新版
 
 **永久链接（始终指向最新版本，不会随版本更新失效）：**
 
 <https://ddt-update.orange-trees.com/android/download/latest>
 
-- 当前版本：**1.0.5**（APK 约 57MB；不内置语音模型，首次使用语音时在 App 内下载）
 - 版本检测 / 更新说明：<https://ddt-update.orange-trees.com/android/version>
 
 ## 电脑版（Windows）
@@ -26,7 +29,7 @@
 
 ## 当前状态（2026-12-05）
 
-- 版本 **1.0.5**（versionCode 6），发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
+- 发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
 - 已发布到 Cloudflare R2，版本检测：`https://ddt-update.orange-trees.com/android/version`；
 - 主力机型：小米 24122RKC7C（Android 17，横屏 2400×1080），多开 3–4 个账号稳定；
 - 游戏画面、点击、键盘输入、聊天、BGM、Socket 登录/战斗均已跑通。
