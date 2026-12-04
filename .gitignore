@@ -1,8 +1,5 @@
 # 账号/凭据，严禁提交
-app/src/com/betterddt/mobile/M0TestAccount.as
 tools/*.keystore
-app/build/
-app/android/NativeBridge/build/
 
 # 新架构
 app-android/build/
