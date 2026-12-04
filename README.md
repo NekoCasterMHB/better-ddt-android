@@ -25,8 +25,6 @@
 | GitHub Releases（便携包 / 历史版本） | <https://github.com/NekoCasterMHB/better-ddt-desktop/releases> |
 | 项目主页 / 源码 | <https://github.com/NekoCasterMHB/better-ddt-desktop> |
 
-> 早期 HARMAN AIR 方案（ANE 不可用、无法执行运行时字节码 eval）已被证伪并删除；当前主线是 `app-android/` 的 WebView + Ruffle 实现。
-
 ## 当前状态（2026-12-05）
 
 - 发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
