@@ -42,12 +42,15 @@
   }
 
   function gesturesAllowed() {
-    return Date.now() - lastGestureAt <= GESTURE_WINDOW_MS;
+    // 键盘按钮会临时把 __ddtForceIme 置 true，允许聚焦隐藏输入框弹键盘
+    return window.__ddtForceIme === true
+      || Date.now() - lastGestureAt <= GESTURE_WINDOW_MS;
   }
 
-  /** 原生层通过 evaluateJavascript 设置的强制屏蔽开关（语音输入模式） */
+  /** 原生层通过 evaluateJavascript 设置的强制屏蔽开关（语音输入模式）；
+   *  键盘按钮放行期间（__ddtForceIme）不屏蔽。 */
   function imeBlocked() {
-    return window.__ddtBlockIme === true;
+    return window.__ddtBlockIme === true && window.__ddtForceIme !== true;
   }
 
   function installImeGuard() {
@@ -562,6 +565,22 @@
     // 关键：canvas 的 CSS 尺寸必须等于 stage 尺寸，缩放交给外层 transform，
     // 否则 Ruffle 的 offset*dpr 坐标换算会错位（点击全部不生效）。
     player.style.cssText = 'display:block;width:' + w + 'px;height:' + h + 'px;background:#000';
+
+    // 小窗输入法：Ruffle 的 #virtual-keyboard 是 1px、top:-100px 的隐藏输入框，
+    // Android 输入法遇到这种离屏小输入框常会切到全屏（extract）模式。
+    // 改成底部一个「正常尺寸但完全透明、不拦截触摸」的输入框，让输入法保持小窗键盘。
+    try {
+      var srIme = player.shadowRoot;
+      if (srIme && !srIme.getElementById('ddt-ime-style')) {
+        var stIme = document.createElement('style');
+        stIme.id = 'ddt-ime-style';
+        stIme.textContent = '#virtual-keyboard{position:fixed!important;left:0!important;bottom:0!important;'
+          + 'top:auto!important;width:70%!important;height:44px!important;opacity:1!important;'
+          + 'color:transparent!important;background:transparent!important;border:0!important;'
+          + 'caret-color:transparent!important;font-size:16px!important;pointer-events:none!important;}';
+        srIme.appendChild(stIme);
+      }
+    } catch (e) {}
 
     var holder = document.createElement('div');
     holder.id = 'ddt-stage';

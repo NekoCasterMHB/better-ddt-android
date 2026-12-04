@@ -14,6 +14,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputConnection;
 
 import java.util.regex.Matcher;
@@ -461,6 +462,69 @@ public class GameTab
         webView.evaluateJavascript(js,
             v -> host.log("audio", account.user + " prefs vol=" + desiredVolume
                 + " on=" + desiredAudioOn + " -> " + v));
+    }
+
+    /** 键盘按钮：调起/收起游戏输入法。
+     *  平时默认屏蔽 IME（点聊天框不弹键盘，语音/注入填字用）；
+     *  这里临时放行 focus，让 Ruffle 的隐藏输入框拿到焦点并弹出系统输入法。 */
+    public void toggleIme()
+    {
+        final InputMethodManager imm =
+            (InputMethodManager) ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+        webView.post(() ->
+        {
+            if (imm != null && imm.isAcceptingText())
+            {
+                // 正在输入：收起键盘并清掉放行标记
+                webView.evaluateJavascript(
+                    "(function(){try{window.__ddtForceIme=false;"
+                        + "var p=document.querySelector('ruffle-player');"
+                        + "var i=p&&p.shadowRoot&&p.shadowRoot.getElementById('virtual-keyboard');"
+                        + "if(i)i.blur();return 'ok';}catch(e){return 'err '+e}})()",
+                    v -> host.log("ime", account.user + " close " + v));
+                imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+                return;
+            }
+            // 放行 IME + 补一个手势（页面守卫要求最近有手势才允许 focus 可编辑元素）
+            webView.evaluateJavascript(
+                "(function(){try{window.__ddtForceIme=true;"
+                    + "try{window.dispatchEvent(new Event('pointerdown'));}catch(e){}"
+                    + "return 'ok';}catch(e){return 'err '+e}})()", null);
+            checkChatInputFocused(focused ->
+            {
+                if (!focused) fireKey("Enter");   // 先调起游戏聊天框（Flash edit 焦点）
+                webView.postDelayed(() ->
+                {
+                    webView.requestFocus();
+                    webView.evaluateJavascript(
+                        "(function(){try{var p=document.querySelector('ruffle-player');"
+                            + "if(!p)return 'no-player';"
+                            + "var i=p.shadowRoot&&p.shadowRoot.getElementById('virtual-keyboard');"
+                            + "if(!i)return 'no-input';i.focus();return 'ok';}catch(e){return 'err '+e}})()",
+                        v ->
+                        {
+                            host.log("ime", account.user + " open " + v);
+                            if (imm == null) return;
+                            try
+                            {
+                                // 重新走一次 InputConnection，让 IME 按最新的 imeOptions 显示（非全屏）
+                                if (webView.hasFocus()) imm.restartInput(webView);
+                                imm.showSoftInput(webView, 0);
+                                host.log("ime", account.user + " imm active=" + imm.isActive()
+                                    + " accept=" + imm.isAcceptingText()
+                                    + " webFocus=" + webView.hasFocus());
+                            }
+                            catch (Exception e)
+                            {
+                                host.log("ime", account.user + " show fail " + e);
+                            }
+                        });
+                    // 放行只针对这次操作：几秒后恢复默认屏蔽，避免场景切换时自动弹键盘
+                    webView.postDelayed(() -> webView.evaluateJavascript(
+                        "window.__ddtForceIme=false", null), 8000);
+                }, focused ? 150 : 600);
+            });
+        });
     }
 
     /** 屏蔽游戏输入法：开关只影响页面里 focus 隐藏输入框的行为，不碰 Flash 内部焦点 */

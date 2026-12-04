@@ -114,6 +114,7 @@ public class MainActivity extends Activity implements GameTab.Host
     private LinearLayout bottomLeft;
     private Button micButton;
     private android.graphics.drawable.Drawable micNormalBg;
+    private Button keyboardButton;
     private FrameLayout voiceOverlay;
     private LinearLayout voiceOverlayCard;
     private TextView voiceOverlayTitle;
@@ -170,6 +171,8 @@ public class MainActivity extends Activity implements GameTab.Host
         getWindow().setNavigationBarColor(Color.BLACK);
 
         store = new AccountStore(this);
+        // 屏蔽游戏输入法已改为固定开启（设置项移除）：旧版本关掉过的用户也强制回到开启
+        store.setBlockGameIme(true);
         serverList = new ServerListFetcher(this);
         store.seedIfEmpty(buildSeedAccount());
         store.resetAutoPassOnce();
@@ -601,6 +604,7 @@ public class MainActivity extends Activity implements GameTab.Host
             arrowDown = null;
             micButton = null;
             micNormalBg = null;
+            keyboardButton = null;
             battleLayer = null;
             battleViews.clear();
             editorLayer = null;
@@ -1278,27 +1282,13 @@ public class MainActivity extends Activity implements GameTab.Host
         enableLp.topMargin = dp(4);
         box.addView(voiceEnable, enableLp);
 
-        Switch imeSwitch = new Switch(this);
-        imeSwitch.setText("屏蔽游戏输入法（点聊天框不弹键盘）");
-        imeSwitch.setChecked(store.blockGameIme());
         voiceEnable.setOnCheckedChangeListener((b, on) ->
         {
-            // 与「屏蔽输入法」完全独立：只控制语音输入本身
+            // 与输入法互不影响：只控制语音输入本身
             store.setVoiceEnabled(on);
             if (micButton != null) micButton.setVisibility(on ? View.VISIBLE : View.GONE);
             toast(on ? "语音输入已启用" : "语音输入已关闭");
         });
-        imeSwitch.setOnCheckedChangeListener((b, on) ->
-        {
-            store.setBlockGameIme(on);
-            for (GameTab t : tabs.values()) t.setBlockGameIme(on);
-            if (on) hideImeNow();
-            toast(on ? "游戏输入法已屏蔽" : "游戏输入法已恢复");
-        });
-        LinearLayout.LayoutParams imeLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        imeLp.topMargin = dp(6);
-        box.addView(imeSwitch, imeLp);
 
         // ---- 语音模型下载（APK 不再内置 230MB 模型）----
         TextView modelTitle = new TextView(this);
@@ -1603,6 +1593,13 @@ public class MainActivity extends Activity implements GameTab.Host
             ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         micLp.setMargins(0, dp(6), 0, dp(2));
         leftBottomBar.addView(micButton, micLp);
+
+        // 语音按钮下方的键盘按钮（只有图标）：调起/收起系统输入法
+        keyboardButton = createKeyboardButton();
+        LinearLayout.LayoutParams kbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        kbLp.setMargins(0, dp(4), 0, dp(2));
+        leftBottomBar.addView(keyboardButton, kbLp);
 
         leftRail.addView(leftBottomBar, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -3587,6 +3584,54 @@ public class MainActivity extends Activity implements GameTab.Host
             android.content.res.ColorStateList.valueOf(0x66FFFFFF), bg, null));
     }
 
+    /** 左栏底部键盘按钮：图标 + 「键盘」，点击调起/收起系统输入法（与麦克风同款） */
+    private Button createKeyboardButton()
+    {
+        Button b = new Button(this);
+        b.setText("键盘");
+        b.setTextSize(13);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setGravity(Gravity.CENTER);
+        b.setIncludeFontPadding(false);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        int iconId = getResources().getIdentifier("ic_keyboard", "drawable", getPackageName());
+        if (iconId != 0)
+        {
+            android.graphics.drawable.Drawable icon = getResources().getDrawable(iconId);
+            icon.setBounds(0, 0, dp(20), dp(20));
+            b.setCompoundDrawables(icon, null, null, null);
+            b.setCompoundDrawablePadding(dp(6));
+        }
+        android.graphics.drawable.GradientDrawable pill =
+            new android.graphics.drawable.GradientDrawable();
+        pill.setCornerRadius(dp(26));
+        pill.setColor(0xCC101318);
+        pill.setStroke(dp(1), 0x33FFFFFF);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x66FFFFFF), pill, null));
+        b.setStateListAnimator(null);
+        b.setElevation(0);
+        b.setOnClickListener(v -> toggleGameKeyboard());
+        return b;
+    }
+
+    /** 调起/收起当前标签的游戏输入法（小窗输入法，不遮挡画面） */
+    private void toggleGameKeyboard()
+    {
+        GameTab t = activeTabId == null ? null : tabs.get(activeTabId);
+        if (t == null)
+        {
+            toast("先进入游戏");
+            return;
+        }
+        t.toggleIme();
+    }
+
     /** 左栏底部麦克风：图标 + 「语音」文字，按住说话 */
     private Button createMicButton()
     {
@@ -4255,7 +4300,7 @@ public class MainActivity extends Activity implements GameTab.Host
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             tab.webView.setVisibility(View.GONE);
             tab.setVolume(0f);
-            tab.setBlockGameIme(store.blockGameIme());
+            tab.setBlockGameIme(true);
             tab.start();
             // 有在线账号就挂前台保活：锁屏/切后台时进程不被冻结，心跳继续
             KeepAliveService.start(this);

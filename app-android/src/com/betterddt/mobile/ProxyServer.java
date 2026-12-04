@@ -490,7 +490,7 @@ public class ProxyServer
             + "ruffe-player,ruffle-player,canvas{touch-action:none;}</style>"
             + "<script>window.__DDT_CFG=" + cfg + ";</script>"
             + "<script src=\"/__ruffle/ruffle.js?rev=20261205h\"></script>"
-            + "<script src=\"/__inject.js?rev=20261205c\"></script>";
+            + "<script src=\"/__inject.js?rev=20261206a\"></script>";
         int idx = html.toLowerCase(Locale.ROOT).indexOf("<head");
         if (idx >= 0)
         {
