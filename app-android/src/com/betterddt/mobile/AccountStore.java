@@ -384,6 +384,17 @@ public class AccountStore
         prefs.edit().putBoolean("blockGameIme", on).apply();
     }
 
+    /** 轮到出手时自动展开快捷出招列表；默认关 */
+    public boolean autoExpandMoves()
+    {
+        return prefs.getBoolean("autoExpandMoves", false);
+    }
+
+    public void setAutoExpandMoves(boolean on)
+    {
+        prefs.edit().putBoolean("autoExpandMoves", on).apply();
+    }
+
     // ---- 蓝牙遥控器（拍照键）----
     public boolean remoteEnabled()
     {

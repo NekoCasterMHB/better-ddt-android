@@ -1032,6 +1032,31 @@ public class MainActivity extends Activity implements GameTab.Host
         customUi.setOnClickListener(v -> showBattleUiEditorPage());
         box.addView(customUi);
 
+        // ---- 快捷出招 ----
+        TextView movesTitle = new TextView(this);
+        movesTitle.setText("快捷出招");
+        movesTitle.setTextColor(C_TEXT);
+        movesTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        movesTitle.setTextSize(15);
+        movesTitle.setPadding(0, dp(16), 0, 0);
+        box.addView(movesTitle);
+
+        TextView movesHint = new TextView(this);
+        movesHint.setText("勾选后，每次轮到本账号出手会自动展开战斗界面右侧的出招列表。");
+        movesHint.setTextColor(0xFF8FA3BF);
+        movesHint.setTextSize(12);
+        box.addView(movesHint);
+
+        Switch autoExpand = new Switch(this);
+        autoExpand.setText("轮到出手自动展开出招列表");
+        autoExpand.setChecked(store.autoExpandMoves());
+        autoExpand.setOnCheckedChangeListener((b, on) ->
+        {
+            store.setAutoExpandMoves(on);
+            toast(on ? "轮到出手时会自动展开出招列表" : "已关闭自动展开");
+        });
+        box.addView(autoExpand);
+
         // ---- 蓝牙拍照键 ----
         TextView title = new TextView(this);
         title.setText("蓝牙拍照键发射");
@@ -1130,6 +1155,45 @@ public class MainActivity extends Activity implements GameTab.Host
         return box;
     }
 
+    /** 移除语音模型：两次确认 */
+    private void confirmRemoveVoiceModel(Runnable paint)
+    {
+        NiceDialog.create(this)
+            .title("移除语音模型")
+            .message("移除后需要重新下载（或等首次识别时重新解压内置模型）才能继续语音识别。")
+            .positive("继续", () ->
+                NiceDialog.create(this)
+                    .title("再次确认")
+                    .message("确定移除语音模型？约 230MB 文件会被删除，此操作不可撤销。")
+                    .positive("移除", () ->
+                    {
+                        removeVoiceModelFiles();
+                        if (paint != null) paint.run();
+                        toast("已移除语音模型");
+                    })
+                    .negative("取消", null)
+                    .create()
+                    .show())
+            .negative("取消", null)
+            .create()
+            .show();
+    }
+
+    private void removeVoiceModelFiles()
+    {
+        try
+        {
+            java.io.File dir = new java.io.File(getFilesDir(), LocalAsr.ASSET_DIR);
+            new java.io.File(dir, LocalAsr.MODEL).delete();
+            new java.io.File(dir, LocalAsr.MODEL + ".part").delete();
+            LocalAsr.reset();
+        }
+        catch (Exception e)
+        {
+            toast("移除失败：" + e);
+        }
+    }
+
     /** 语音设置：启用语音输入、屏蔽游戏输入法、按住说话测试 */
     private LinearLayout buildVoiceSettings()
     {
@@ -1195,10 +1259,12 @@ public class MainActivity extends Activity implements GameTab.Host
         final TextView modelStatus = new TextView(this);
         modelStatus.setTextColor(0xFF8FA3BF);
         modelStatus.setTextSize(12);
-        box.addView(modelStatus);
-
+        modelStatus.setLineSpacing(dp(1), 1f);
         final long[] dlProgress = {0, 0};
-        final Button modelBtn = new Button(this);
+        // 用 TextView 做大按钮/小按钮，避免 NiceDialog 统一重设 Button 背景
+        final TextView modelBtn = new TextView(this);
+        modelBtn.setGravity(Gravity.CENTER);
+        modelBtn.setClickable(true);
         final Runnable paintModel = () ->
         {
             if (ModelDownloader.isRunning())
@@ -1212,17 +1278,19 @@ public class MainActivity extends Activity implements GameTab.Host
             else if (LocalAsr.hasExtractedModel(this))
             {
                 modelStatus.setText("已就绪，可离线识别");
-                modelBtn.setText("重新下载语音模型");
+                modelBtn.setText("移除语音模型");
+                modelBtn.setVisibility(View.VISIBLE);
             }
             else if (LocalAsr.hasModel(this))
             {
                 modelStatus.setText("已内置（首次识别时自动解压）");
-                modelBtn.setText("重新下载语音模型");
+                modelBtn.setVisibility(View.GONE);
             }
             else
             {
-                modelStatus.setText("未下载：语音输入与识别测试不可用");
-                modelBtn.setText("下载语音模型（约 230MB）");
+                modelStatus.setText("未下载（约 230MB）：语音输入不可用");
+                modelBtn.setText("下载模型");
+                modelBtn.setVisibility(View.VISIBLE);
             }
         };
         modelBtn.setOnClickListener(v ->
@@ -1231,6 +1299,11 @@ public class MainActivity extends Activity implements GameTab.Host
             {
                 ModelDownloader.cancel();
                 ui.postDelayed(paintModel, 200);
+                return;
+            }
+            if (LocalAsr.hasExtractedModel(this))
+            {
+                confirmRemoveVoiceModel(paintModel);
                 return;
             }
             dlProgress[0] = 0;
@@ -1270,10 +1343,32 @@ public class MainActivity extends Activity implements GameTab.Host
             });
             paintModel.run();
         });
+        modelBtn.setTextSize(11);
+        modelBtn.setAllCaps(false);
+        modelBtn.setTextColor(0xFFFF8A80);
+        modelBtn.setMinWidth(0);
+        modelBtn.setMinimumWidth(0);
+        modelBtn.setMinHeight(0);
+        modelBtn.setMinimumHeight(0);
+        modelBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable modelBg = new GradientDrawable();
+        modelBg.setColor(0x33FF5252);
+        modelBg.setCornerRadius(dp(6));
+        modelBtn.setBackground(modelBg);
+
+        LinearLayout modelRow = new LinearLayout(this);
+        modelRow.setOrientation(LinearLayout.HORIZONTAL);
+        modelRow.setGravity(Gravity.CENTER_VERTICAL);
+        modelRow.addView(modelStatus, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams modelBtnLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modelBtnLp.leftMargin = dp(8);
+        modelRow.addView(modelBtn, modelBtnLp);
         LinearLayout.LayoutParams modelLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modelLp.topMargin = dp(6);
-        box.addView(modelBtn, modelLp);
+        box.addView(modelRow, modelLp);
         paintModel.run();
 
         // ---- 语音转文字测试：按住说话，松开识别并弹窗显示 ----
@@ -1630,18 +1725,27 @@ public class MainActivity extends Activity implements GameTab.Host
             toast("请先在 设置 → Boss下单 登录");
             return;
         }
-        client.fetchAvailability(new BossSiteClient.Result<BossSiteClient.Supply>()
+        client.fetchMe(client.token(), new BossSiteClient.Result<BossSiteClient.Me>()
         {
             @Override
-            public void ok(BossSiteClient.Supply value)
+            public void ok(BossSiteClient.Me value)
             {
                 BossOrderDialog.show(MainActivity.this, value, () -> refreshRails());
             }
 
             @Override
-            public void fail(String message, int code)
+            public void fail(String message, int status, String code)
             {
-                BossOrderDialog.show(MainActivity.this, null, () -> refreshRails());
+                if (status == 401 || "SESSION_REPLACED".equals(code))
+                {
+                    client.clearSession();
+                    toast("SESSION_REPLACED".equals(code)
+                        ? "账号已在其他设备登录登录器，当前已下线"
+                        : "登录已过期，请重新登录");
+                    updateBossRailButton();
+                    return;
+                }
+                toast("读取账户失败：" + message);
             }
         });
     }
@@ -2024,6 +2128,21 @@ public class MainActivity extends Activity implements GameTab.Host
             add.setOnClickListener(v -> showMoveDialog(null));
             box.addView(add);
 
+            android.widget.CheckBox autoExpand = new android.widget.CheckBox(this);
+            autoExpand.setText("自动展开");
+            autoExpand.setTextSize(9);
+            autoExpand.setTextColor(0xFFD6DBE2);
+            autoExpand.setSingleLine(true);
+            autoExpand.setIncludeFontPadding(false);
+            autoExpand.setPadding(0, dp(4), 0, dp(2));
+            autoExpand.setChecked(store.autoExpandMoves());
+            autoExpand.setOnCheckedChangeListener((b, on) ->
+            {
+                store.setAutoExpandMoves(on);
+                toast(on ? "轮到出手时会自动展开出招列表" : "已关闭自动展开");
+            });
+            box.addView(autoExpand);
+
             rightRail.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             refreshMoveList();
@@ -2036,9 +2155,18 @@ public class MainActivity extends Activity implements GameTab.Host
         battleLayer.setVisibility(View.VISIBLE);
 
         addBattleView("back", battleExitButton(), dp(72), dp(40));
-        addBattleView("quick",
-            battleTextButton(movesOpen ? "收起出招" : "快捷出招"),
-            dp(72), dp(40));
+        if (movesOpen)
+        {
+            addBattleView("quick", battleTextButton("收起出招"), dp(72), dp(40));
+        }
+        else
+        {
+            ImageView quickImg = new ImageView(this);
+            quickImg.setImageBitmap(uiBitmap("ui/quick_moves.png"));
+            quickImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            quickImg.setContentDescription("快捷出招");
+            addBattleView("quick", quickImg, dp(72), dp(40));
+        }
         addBattleView("left", battleArrowButton("◀", "ArrowLeft"), dp(68), dp(84));
         addBattleView("right", battleArrowButton("▶", "ArrowRight"), dp(68), dp(84));
 
@@ -2318,7 +2446,7 @@ public class MainActivity extends Activity implements GameTab.Host
         switch (id)
         {
             case "back":     return battleExitButton();
-            case "quick":    return battleTextButton("快捷出招");
+            case "quick":    return plainImage("ui/quick_moves.png");
             case "up":       return battleArrowStyleButton("▲");
             case "down":     return battleArrowStyleButton("▼");
             case "left":     return battleArrowStyleButton("◀");
@@ -4072,6 +4200,8 @@ public class MainActivity extends Activity implements GameTab.Host
             tab.setVolume(0f);
             tab.setBlockGameIme(store.blockGameIme());
             tab.start();
+            // 有在线账号就挂前台保活：锁屏/切后台时进程不被冻结，心跳继续
+            KeepAliveService.start(this);
         }
         else if (tab.webView.getParent() == null)
         {
@@ -4138,6 +4268,7 @@ public class MainActivity extends Activity implements GameTab.Host
             // 认为「已经在激活状态」而跳过 refreshRails，新卡片就不出现在左栏。
             activeTabId = null;
             railsDirty = false;
+            KeepAliveService.stop(this);
             showLauncher();
             return;
         }
@@ -4468,6 +4599,12 @@ public class MainActivity extends Activity implements GameTab.Host
             activateTab(tab.account.id, true);
             // 回合开始：右侧栏切换成战斗仪表盘（已在该模式则不重建，避免打断长按）
             if (!battleMode) buildBattleRail();
+            // 自动展开快捷出招列表
+            if (store.autoExpandMoves() && !movesOpen)
+            {
+                movesOpen = true;
+                buildBattleRail();
+            }
             log("ui", "turn->battle rail active=" + activeTabId + " rail=" + (rightRail != null)
                 + " children=" + (rightRail == null ? -1 : rightRail.getChildCount())
                 + " battleMode=" + battleMode);
@@ -4728,6 +4865,8 @@ public class MainActivity extends Activity implements GameTab.Host
     {
         super.onResume();
         updatePipState();
+        // 有在线标签就确保保活服务在跑（万一被系统回收后自愈）
+        if (!tabs.isEmpty()) KeepAliveService.start(this);
         // 从后台/PiP 回到前台：明确恢复当前标签的渲染循环。
         // 停在工作台时不要恢复（标签仍是隐藏的，恢复会空跑），等用户点进标签再走 activateTab。
         GameTab active = launcher == null && activeTabId != null ? tabs.get(activeTabId) : null;
@@ -4830,6 +4969,8 @@ public class MainActivity extends Activity implements GameTab.Host
         super.onPictureInPictureModeChanged(inPip, config);
         pipActive = inPip;
         log("pip", inPip ? "on" : "off");
+        // 小窗/锁屏期间确保保活服务在跑（幂等）
+        if (inPip) KeepAliveService.start(this);
         applyPipLayout(inPip);
         // PiP 进出会冻结/恢复 WebView 的 rAF，必须显式重启，否则回到全屏后卡屏
         GameTab active = activeTabId == null ? null : tabs.get(activeTabId);
@@ -4962,6 +5103,7 @@ public class MainActivity extends Activity implements GameTab.Host
         cancelMicRecording();
         try { if (simReceiver != null) unregisterReceiver(simReceiver); } catch (Exception ignored) {}
         for (GameTab t : new ArrayList<>(tabs.values())) t.destroy();
+        KeepAliveService.stop(this);
         if (gateway != null) gateway.shutdown();
         super.onDestroy();
     }

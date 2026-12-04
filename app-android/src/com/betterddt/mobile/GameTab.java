@@ -627,6 +627,8 @@ public class GameTab
                         stopBackgroundTick();
                         host.log("perf", account.user + " frames back -> rAF");
                         webView.evaluateJavascript("window.__ddtResume&&window.__ddtResume()", null);
+                        // 熄屏/隐藏时为了不在黑屏里放一晚声音临时静音，恢复出帧后还原
+                        setVolume(muted ? 0f : 1f);
                     }
                 }
                 else if (raf >= 0 && hasPlayer)
@@ -641,10 +643,14 @@ public class GameTab
                             + (hidden ? "hidden" : "stalled") + ") -> native tick");
                         webView.evaluateJavascript("window.__ddtPause&&window.__ddtPause()", null);
                         startBackgroundTick();
+                        // 页面已不可见（锁屏/后台），静音但保持音频时钟与 tick 运行
+                        setVolume(0f);
                     }
                 }
-                watchHandler.postDelayed(this, 1000);
             });
+            // 页面可能被系统挂起导致 evaluateJavascript 回调丢失；定时器放在回调外，
+            // 保证看门狗不会因此停摆。
+            watchHandler.postDelayed(this, 1000);
         }
     };
 

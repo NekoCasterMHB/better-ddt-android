@@ -7,6 +7,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 发版时排除内置语音模型（首次使用由 App 内下载）
+NO_MODEL = "--no-model" in sys.argv
 APP = os.path.join(ROOT, "app-android")
 OUT = os.path.join(APP, "build")
 ENV = r"D:\workspace\_tools\bddt-env"
@@ -105,6 +107,9 @@ def main():
             for f in files:
                 full = os.path.join(dirpath, f)
                 rel = os.path.relpath(full, assets_root).replace("\\\\", "/").replace("\\", "/")
+                if NO_MODEL and rel == "sensevoice/model.int8.onnx":
+                    print("  (skip assets/" + rel + ")")
+                    continue
                 # 大模型文件不压缩，避免每次打包耗费大量时间（体积基本不变）
                 compress = zipfile.ZIP_STORED if f.endswith((".onnx", ".bin")) else zipfile.ZIP_DEFLATED
                 zout.write(full, "assets/" + rel, compress_type=compress)

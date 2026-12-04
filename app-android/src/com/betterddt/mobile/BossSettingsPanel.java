@@ -1,22 +1,19 @@
 package com.betterddt.mobile;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
-
-import org.json.JSONObject;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
 import android.text.TextWatcher;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.RelativeSizeSpan;
-import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,23 +22,30 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 
 /**
- * 设置 → Boss 战下单系统（仅第七大道怀旧服）。
+ * 设置 → Boss 战下单（Open API v1）
  *
- * 未登录：只显示说明 + 「账号注册 / 账号登录」两个大按钮；
- * 注册/登录：QQ 号 + 验证码（注册固定带邀请码 JG8M9VAFMR），成功即记 token；
- * 登录后：说明与登录 UI 全部隐藏，只显示平台放量 + 账户积分，进入 tab 查询一次，不轮询。
+ * 未登录：区服三选一 + 「注册新账户 / 已有账号登录」（两者都走 auth/login，注册需手动提交）。
+ * 登录后：账号卡（可用积分 + 充值）、在途订单/单价、平台余量进度条（官网公开接口，60s 刷新）、
+ *        下单/历史订单/转积分、进行中订单卡片（可取消）、区服群号 footer。
  */
 public class BossSettingsPanel extends LinearLayout
 {
-    private static final String REFERRAL_CODE = "JG8M9VAFMR";
-
     private static final int C_TEXT = 0xFFE6EDF7;
     private static final int C_HINT = 0xFF8FA3BF;
     private static final int C_ERR = 0xFFFF6B6B;
+    private static final int C_OK = 0xFF66BB6A;
+    private static final int C_WARN = 0xFFE6A23C;
     private static final int C_ACCENT = 0xFF2A6FD6;
+    private static final int C_RED = 0xFFC0392B;
 
     private static final int CARD_TEXT = 0xFFE6EDF7;
     private static final int CARD_MUTED = 0xFF8FA3BF;
@@ -50,17 +54,19 @@ public class BossSettingsPanel extends LinearLayout
     private static final int CARD_BG = 0xFF1A2029;
     private static final int CARD_BTN = 0xFF232B36;
 
-    private static final int C_SUCCESS = 0xFF66BB6A;
-    private static final int C_WARNING = 0xFFE6A23C;
-    private static final int C_DANGER = 0xFFF56C6C;
-    private static final int C_INFO = 0xFF8FA3BF;
-
     private static final int MODE_NONE = 0;
     private static final int MODE_LOGIN = 1;
     private static final int MODE_REGISTER = 2;
 
+    private static final long AUTO_REFRESH_MS = 60000;
+
     private final BossSiteClient client;
     private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private TextView zoneRefresh;
+    private android.widget.Spinner zoneSpinner;
+    private boolean zoneInit;
+    private boolean zoneUserPick;
 
     private LinearLayout introBox;
     private LinearLayout authBox;
@@ -68,26 +74,32 @@ public class BossSettingsPanel extends LinearLayout
     private EditText codeInput;
     private Button sendBtn;
     private TextView actionBtn;
+    private TextView authTitle;
 
     private LinearLayout accountBox;
     private TextView accountLabel;
     private TextView status;
 
+    private LinearLayout balanceCard;
+    private TextView balanceValue;
+    private TextView rechargeBtn;
+
     private LinearLayout supplyCard;
     private View supplyDot;
     private TextView supplyTitle;
     private TextView supplyQty;
-    private TextView giftLine;
     private LinearLayout supplyTrack;
     private View supplyFill;
     private View supplyGap;
-    private TextView supplyOrderBtn;
-    private BossSiteClient.Supply lastSupply;
+    private TextView orderBtn;
+    private TextView lackHint;
 
-    private LinearLayout balanceCard;
-    private TextView balanceValue;
-    private TextView balanceDetail;
+    private LinearLayout actionRow;
+    private LinearLayout activeBox;
+    private LinearLayout activeList;
+    private LinearLayout footer;
 
+    private BossSiteClient.Me me;
     private int mode = MODE_NONE;
     private boolean busy;
     private boolean shown;
@@ -102,122 +114,141 @@ public class BossSettingsPanel extends LinearLayout
         setPadding(dp(20), dp(8), dp(20), dp(12));
         build(activity);
         updateLoginState();
+        autoRefresh = () ->
+        {
+            if (!shown) return;
+            if (client.hasToken()) refreshAll(false);
+            ui.postDelayed(autoRefresh, AUTO_REFRESH_MS);
+        };
     }
 
-    // ---------- 生命周期（由设置弹窗调用） ----------
+    // ---------- 生命周期 ----------
 
     public void onShown()
     {
         shown = true;
         updateLoginState();
-        if (client.hasToken()) refresh();
+        if (client.hasToken()) refreshAll(true);
+        ui.removeCallbacks(autoRefresh);
+        ui.postDelayed(autoRefresh, AUTO_REFRESH_MS);
     }
 
     public void onHidden()
     {
         shown = false;
+        ui.removeCallbacks(autoRefresh);
         hideKeyboard();
     }
 
-    // ---------- 构建界面 ----------
+    private Runnable autoRefresh;
+
+    // ---------- 构建 ----------
 
     private void build(MainActivity activity)
     {
-        buildIntro(activity);
-        buildAuth(activity);
+        TextView desc = new TextView(activity);
+        desc.setText("仅支持第七大道怀旧服；先选区服再登录（新 QQ 的体验积分会发到所选区服）");
+        desc.setTextColor(C_HINT);
+        desc.setTextSize(12);
+        desc.setLineSpacing(dp(2), 1f);
+        desc.setPadding(0, dp(2), 0, dp(8));
+        addView(desc);
 
-        accountBox = new LinearLayout(activity);
-        accountBox.setOrientation(HORIZONTAL);
-        accountBox.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout zoneRow = new LinearLayout(activity);
+        zoneRow.setOrientation(LinearLayout.HORIZONTAL);
+        zoneRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        accountLabel = new TextView(activity);
-        accountLabel.setTextColor(C_HINT);
-        accountLabel.setTextSize(12);
-        accountBox.addView(accountLabel, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView switchBtn = new TextView(activity);
-        switchBtn.setText("切换账号");
-        switchBtn.setTextColor(C_ACCENT);
-        switchBtn.setTextSize(12);
-        switchBtn.setPadding(dp(8), dp(4), 0, dp(4));
-        switchBtn.setOnClickListener(v ->
+        zoneSpinner = new android.widget.Spinner(activity);
+        android.widget.ArrayAdapter<String> zoneAdapter = new android.widget.ArrayAdapter<>(
+            activity, android.R.layout.simple_spinner_item,
+            new String[]{"1-3 合区", "4 区", "5 区"});
+        zoneAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        zoneSpinner.setAdapter(zoneAdapter);
+        zoneSpinner.setSelection(zoneIndex(client.zone()));
+        zoneSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener()
         {
-            client.clearSession();
-            status("");
-            updateLoginState();
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view,
+                                       int position, long id)
+            {
+                // 只有用户手动选择才切区，忽略 Spinner 初始化/回填触发的回调
+                if (!zoneUserPick) return;
+                zoneUserPick = false;
+                String z = BossSiteClient.ZONES[position];
+                if (!z.equals(client.zone())) switchZone(z);
+            }
+
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
-        accountBox.addView(switchBtn);
-        addView(accountBox);
+        zoneSpinner.setOnTouchListener((v, e) ->
+        {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+            {
+                zoneUserPick = true;
+            }
+            return false;
+        });
+        zoneRow.addView(zoneSpinner, new LinearLayout.LayoutParams(
+            0, dp(40), 1f));
 
-        status = new TextView(activity);
-        status.setTextColor(C_HINT);
-        status.setTextSize(12);
-        status.setPadding(0, dp(3), 0, dp(4));
-        status.setVisibility(View.GONE);
-        addView(status);
+        zoneRefresh = new TextView(activity);
+        zoneRefresh.setText("刷新");
+        zoneRefresh.setTextColor(C_ACCENT);
+        zoneRefresh.setTextSize(12);
+        zoneRefresh.setPadding(dp(12), dp(8), 0, dp(8));
+        zoneRefresh.setOnClickListener(v ->
+        {
+            if (client.hasToken()) refreshAll(true);
+            else toast("登录后可刷新");
+        });
+        zoneRow.addView(zoneRefresh);
+        addView(zoneRow);
+        zoneInit = true;
 
-        buildSupplyCard(activity);
-        buildBalanceCard(activity);
-    }
-
-    /** 未登录首页：系统说明 + 注册/登录两个大按钮 */
-    private void buildIntro(MainActivity activity)
-    {
+        // 未登录：注册 / 登录两个入口
         introBox = new LinearLayout(activity);
         introBox.setOrientation(VERTICAL);
-
-        TextView only = new TextView(activity);
-        only.setText("仅支持第七大道怀旧服 1~3区");
-        only.setTextColor(C_HINT);
-        only.setTextSize(12);
-        introBox.addView(only);
-
-        TextView desc = new TextView(activity);
-        desc.setText("快捷购买boss战房间加速推本，价格实惠");
-        desc.setTextColor(C_TEXT);
-        desc.setTextSize(14);
-        desc.setLineSpacing(dp(3), 1f);
-        desc.setPadding(0, dp(6), 0, dp(4));
-        introBox.addView(desc);
-
-        giftLine = new TextView(activity);
-        giftLine.setTextColor(C_ACCENT);
-        giftLine.setTextSize(12);
-        giftLine.setPadding(0, 0, 0, dp(12));
-        giftLine.setText("注册免费体验");
-        introBox.addView(giftLine);
+        TextView introHint = new TextView(activity);
+        introHint.setText("注册和登录都用 QQ 邮箱验证码；新 QQ 首次登录会在当前区服建号并发放体验积分。");
+        introHint.setTextColor(C_TEXT);
+        introHint.setTextSize(13);
+        introHint.setLineSpacing(dp(2), 1f);
+        introHint.setPadding(0, dp(10), 0, dp(12));
+        introBox.addView(introHint);
 
         TextView reg = bigAction(activity, "注册新账户", true);
         reg.setOnClickListener(v -> switchMode(MODE_REGISTER));
-        introBox.addView(reg, bigButtonLp(0));
+        introBox.addView(reg, bigLp(0));
 
         TextView login = bigAction(activity, "已有账号登录", false);
         login.setOnClickListener(v -> switchMode(MODE_LOGIN));
-        introBox.addView(login, bigButtonLp(dp(8)));
-
+        introBox.addView(login, bigLp(dp(8)));
         addView(introBox);
-    }
 
-    /** 注册 / 登录共用的表单 */
-    private void buildAuth(MainActivity activity)
-    {
+        // 认证表单
         authBox = new LinearLayout(activity);
         authBox.setOrientation(VERTICAL);
         authBox.setVisibility(View.GONE);
+        authTitle = new TextView(activity);
+        authTitle.setTextColor(C_TEXT);
+        authTitle.setTextSize(14);
+        authTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        authTitle.setPadding(0, dp(6), 0, dp(4));
+        authBox.addView(authTitle);
 
         LinearLayout qqRow = new LinearLayout(activity);
         qqRow.setOrientation(HORIZONTAL);
         qqRow.setGravity(Gravity.CENTER_VERTICAL);
-
         qqInput = new EditText(activity);
+        qqInput.setHint("QQ 号（5~12 位数字）");
         qqInput.setTextSize(14);
         qqInput.setSingleLine(true);
         qqInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         qqInput.setText(client.qq());
         qqRow.addView(qqInput, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         sendBtn = new Button(activity);
-        sendBtn.setText("发送验证码");
+        sendBtn.setText("获取验证码");
         sendBtn.setTextSize(12);
         sendBtn.setAllCaps(false);
         sendBtn.setMinHeight(0);
@@ -228,29 +259,25 @@ public class BossSettingsPanel extends LinearLayout
         authBox.addView(qqRow);
 
         codeInput = new EditText(activity);
+        codeInput.setHint("6 位验证码");
         codeInput.setTextSize(14);
         codeInput.setSingleLine(true);
         codeInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         codeInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
         codeInput.addTextChangedListener(new TextWatcher()
         {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-            @Override
-            public void afterTextChanged(Editable s)
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s)
             {
-                // 只有登录态才「填满 6 位自动登录」，注册必须手动点按钮
-                if (mode == MODE_LOGIN && s.length() == 6 && !busy) submit();
+                // 登录模式填满 6 位自动提交；注册模式必须手动点
+                if (mode == MODE_LOGIN && s.length() == 6 && !busy) login();
             }
         });
         authBox.addView(codeInput);
 
         actionBtn = bigAction(activity, "登录", true);
-        actionBtn.setOnClickListener(v -> submit());
+        actionBtn.setOnClickListener(v -> login());
         LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
         actionLp.topMargin = dp(6);
@@ -264,209 +291,304 @@ public class BossSettingsPanel extends LinearLayout
         back.setPadding(0, dp(10), 0, dp(2));
         back.setOnClickListener(v -> showIntro());
         authBox.addView(back);
-
         addView(authBox);
+
+        // 已登录
+        accountBox = new LinearLayout(activity);
+        accountBox.setOrientation(HORIZONTAL);
+        accountBox.setGravity(Gravity.CENTER_VERTICAL);
+        accountLabel = new TextView(activity);
+        accountLabel.setTextColor(C_HINT);
+        accountLabel.setTextSize(12);
+        accountBox.addView(accountLabel, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView switchBtn = new TextView(activity);
+        switchBtn.setText("切换账号");
+        switchBtn.setTextColor(C_ACCENT);
+        switchBtn.setTextSize(12);
+        switchBtn.setPadding(dp(8), dp(4), 0, dp(4));
+        switchBtn.setOnClickListener(v ->
+        {
+            client.logout(new BossSiteClient.Result<String>()
+            {
+                @Override public void ok(String value) {}
+                @Override public void fail(String message, int status, String code) {}
+            });
+            client.clearSession();
+            me = null;
+            codeInput.setText("");
+            status("");
+            updateLoginState();
+        });
+        accountBox.addView(switchBtn);
+        addView(accountBox);
+
+        status = new TextView(activity);
+        status.setTextColor(C_HINT);
+        status.setTextSize(12);
+        status.setPadding(0, dp(3), 0, dp(4));
+        status.setVisibility(View.GONE);
+        addView(status);
+
+        buildCards(activity);
+        buildActions(activity);
+        buildActiveOrders(activity);
+        buildFooter(activity);
     }
 
-    private void buildSupplyCard(MainActivity activity)
+    /** 平台余量在左，可用积分在右，各占一半 */
+    private void buildCards(MainActivity activity)
     {
-        supplyCard = card(activity);
-        supplyCard.setVisibility(View.GONE);
-
         LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-
-        supplyDot = new View(activity);
-        row.addView(supplyDot, new LinearLayout.LayoutParams(dp(8), dp(8)));
-
-        supplyTitle = new TextView(activity);
-        supplyTitle.setTextColor(CARD_TEXT);
-        supplyTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        supplyTitle.setTextSize(15);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleLp.leftMargin = dp(8);
-        row.addView(supplyTitle, titleLp);
-
-        supplyCard.addView(row);
-
-        supplyQty = new TextView(activity);
-        supplyQty.setTextColor(CARD_MUTED);
-        supplyQty.setTextSize(13);
-        LinearLayout.LayoutParams qtyLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qtyLp.topMargin = dp(6);
-        qtyLp.leftMargin = dp(16);
-        supplyCard.addView(supplyQty, qtyLp);
-
-        supplyTrack = new LinearLayout(activity);
-        supplyTrack.setOrientation(HORIZONTAL);
-        GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setColor(CARD_TRACK);
-        trackBg.setCornerRadius(dp(3));
-        supplyTrack.setBackground(trackBg);
-
-        supplyFill = new View(activity);
-        GradientDrawable fillBg = new GradientDrawable();
-        fillBg.setColor(C_SUCCESS);
-        fillBg.setCornerRadius(dp(3));
-        supplyFill.setBackground(fillBg);
-        supplyFill.setLayoutParams(new LinearLayout.LayoutParams(0,
-            ViewGroup.LayoutParams.MATCH_PARENT, 0f));
-        supplyTrack.addView(supplyFill);
-
-        supplyGap = new View(activity);
-        supplyGap.setLayoutParams(new LinearLayout.LayoutParams(0,
-            ViewGroup.LayoutParams.MATCH_PARENT, 100f));
-        supplyTrack.addView(supplyGap);
-
-        LinearLayout barRow = new LinearLayout(activity);
-        barRow.setOrientation(HORIZONTAL);
-        barRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout trackWrap = new LinearLayout(activity);
-        trackWrap.setOrientation(VERTICAL);
-        trackWrap.setGravity(Gravity.CENTER_VERTICAL);
-        trackWrap.addView(supplyTrack, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(6)));
-        barRow.addView(trackWrap, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        supplyOrderBtn = new TextView(activity);
-        supplyOrderBtn.setText("立即下单");
-        supplyOrderBtn.setTextSize(12);
-        supplyOrderBtn.setTextColor(Color.WHITE);
-        supplyOrderBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        supplyOrderBtn.setGravity(Gravity.CENTER);
-        GradientDrawable orderBg = new GradientDrawable();
-        orderBg.setColor(C_ACCENT);
-        orderBg.setCornerRadius(dp(6));
-        supplyOrderBtn.setBackground(orderBg);
-        supplyOrderBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        supplyOrderBtn.setOnClickListener(v -> openOrderDialog());
-        LinearLayout.LayoutParams orderLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        orderLp.leftMargin = dp(10);
-        barRow.addView(supplyOrderBtn, orderLp);
-
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        buildSupplyCard(activity);
+        buildBalanceCard(activity);
+        // 平台余量 2/3，可用积分 1/3
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 2f);
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        right.leftMargin = dp(8);
+        row.addView(supplyCard, left);
+        row.addView(balanceCard, right);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        barLp.topMargin = dp(10);
-        supplyCard.addView(barRow, barLp);
-
-        addView(supplyCard);
+        rowLp.topMargin = dp(8);
+        addView(row, rowLp);
+        supplyCard.setVisibility(View.GONE);
+        balanceCard.setVisibility(View.GONE);
     }
 
     private void buildBalanceCard(MainActivity activity)
     {
-        balanceCard = card(activity);
-        balanceCard.setVisibility(View.GONE);
-
-        LinearLayout head = new LinearLayout(activity);
-        head.setOrientation(HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
+        balanceCard = card(activity, false);
 
         TextView label = new TextView(activity);
-        label.setText("账户积分");
+        label.setText("可用积分");
         label.setTextColor(CARD_MUTED);
-        label.setTextSize(13);
-        head.addView(label, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView recharge = new TextView(activity);
-        recharge.setText("充值");
-        recharge.setTextColor(C_ACCENT);
-        recharge.setTextSize(12);
-        recharge.setPadding(dp(8), dp(2), 0, dp(2));
-        recharge.setOnClickListener(v ->
-            BossRechargeDialog.show((MainActivity) getContext(), this::refresh));
-        head.addView(recharge);
-        balanceCard.addView(head);
+        label.setTextSize(12);
+        balanceCard.addView(label);
 
         balanceValue = new TextView(activity);
         balanceValue.setTextColor(CARD_TEXT);
         balanceValue.setTypeface(Typeface.DEFAULT_BOLD);
-        balanceValue.setTextSize(22);
+        balanceValue.setTextSize(20);
         balanceValue.setText("—");
         LinearLayout.LayoutParams valueLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         valueLp.topMargin = dp(2);
         balanceCard.addView(balanceValue, valueLp);
 
-        balanceDetail = new TextView(activity);
-        balanceDetail.setTextColor(CARD_MUTED);
-        balanceDetail.setTextSize(12);
-        LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        detailLp.topMargin = dp(2);
-        balanceCard.addView(balanceDetail, detailLp);
+        // 把充值按钮压到卡片底部，与左侧「下单」同一水平线
+        View spacer = new View(activity);
+        balanceCard.addView(spacer, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        addView(balanceCard);
-    }
-
-    private LinearLayout card(Context ctx)
-    {
-        LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(VERTICAL);
-        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        rechargeBtn = new TextView(activity);
+        rechargeBtn.setText("充值");
+        rechargeBtn.setTextSize(12);
+        rechargeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        rechargeBtn.setTextColor(Color.WHITE);
+        rechargeBtn.setGravity(Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD_BG);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), CARD_BORDER);
-        box.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+        bg.setColor(C_RED);
+        bg.setCornerRadius(dp(6));
+        rechargeBtn.setBackground(bg);
+        rechargeBtn.setOnClickListener(v ->
+            BossRechargeDialog.show((MainActivity) getContext(),
+                me == null ? "" : me.qq, () -> refreshAll(false)));
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        rbLp.topMargin = dp(8);
+        balanceCard.addView(rechargeBtn, rbLp);
+    }
+
+    private void buildSupplyCard(MainActivity activity)
+    {
+        supplyCard = card(activity, false);
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        supplyDot = new View(activity);
+        row.addView(supplyDot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        supplyTitle = new TextView(activity);
+        supplyTitle.setTextColor(CARD_TEXT);
+        supplyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        supplyTitle.setTextSize(13);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.leftMargin = dp(8);
+        row.addView(supplyTitle, titleLp);
+        supplyCard.addView(row);
+
+        supplyQty = new TextView(activity);
+        supplyQty.setTextColor(CARD_MUTED);
+        supplyQty.setTextSize(12);
+        LinearLayout.LayoutParams qtyLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qtyLp.topMargin = dp(4);
+        qtyLp.leftMargin = dp(16);
+        supplyCard.addView(supplyQty, qtyLp);
+
+        supplyTrack = new LinearLayout(activity);
+        supplyTrack.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(CARD_TRACK);
+        trackBg.setCornerRadius(dp(3));
+        supplyTrack.setBackground(trackBg);
+        supplyFill = new View(activity);
+        GradientDrawable fillBg = new GradientDrawable();
+        fillBg.setColor(C_OK);
+        fillBg.setCornerRadius(dp(3));
+        supplyFill.setBackground(fillBg);
+        supplyFill.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.MATCH_PARENT, 0f));
+        supplyTrack.addView(supplyFill);
+        supplyGap = new View(activity);
+        supplyGap.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.MATCH_PARENT, 100f));
+        supplyTrack.addView(supplyGap);
+
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+        barLp.topMargin = dp(8);
+        supplyCard.addView(supplyTrack, barLp);
+
+        orderBtn = new TextView(activity);
+        orderBtn.setText("下单");
+        orderBtn.setTextSize(12);
+        orderBtn.setTextColor(Color.WHITE);
+        orderBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        orderBtn.setGravity(Gravity.CENTER);
+        GradientDrawable orderBg = new GradientDrawable();
+        orderBg.setColor(C_ACCENT);
+        orderBg.setCornerRadius(dp(6));
+        orderBtn.setBackground(orderBg);
+        orderBtn.setOnClickListener(v -> openOrder());
+        LinearLayout.LayoutParams orderLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        orderLp.topMargin = dp(8);
+        supplyCard.addView(orderBtn, orderLp);
+
+        lackHint = new TextView(activity);
+        lackHint.setTextColor(C_ERR);
+        lackHint.setTextSize(11);
+        lackHint.setPadding(0, dp(6), 0, 0);
+        lackHint.setVisibility(View.GONE);
+        supplyCard.addView(lackHint);
+
+        // 进度条不显示时（缺总量）也保留标题与状态
+        supplyTrack.setVisibility(View.GONE);
+    }
+
+    private void buildActions(MainActivity activity)
+    {
+        actionRow = new LinearLayout(activity);
+        actionRow.setOrientation(HORIZONTAL);
+        TextView history = bigAction(activity, "历史订单", false);
+        history.setOnClickListener(v -> BossHistoryDialog.show((MainActivity) getContext()));
+        TextView transfer = bigAction(activity, "转积分", false);
+        transfer.setOnClickListener(v -> openLink(false));
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        tLp.leftMargin = dp(8);
+        actionRow.addView(history, hLp);
+        actionRow.addView(transfer, tLp);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        box.setLayoutParams(lp);
-        return box;
+        rowLp.topMargin = dp(10);
+        addView(actionRow, rowLp);
     }
 
-    /**
-     * 大按钮用 TextView 而不是 Button：NiceDialog 会给所有 Button 重设背景，
-     * 自定义配色会被覆盖。
-     */
-    private TextView bigAction(Context ctx, String text, boolean primary)
+    private void buildActiveOrders(MainActivity activity)
     {
-        TextView b = new TextView(ctx);
-        b.setText(text);
-        b.setTextSize(16);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setGravity(Gravity.CENTER);
-        b.setClickable(true);
-        b.setFocusable(true);
-        int normal = primary ? C_ACCENT : CARD_BTN;
-        int pressed = primary ? 0xFF245FB8 : 0xFF2C3644;
-        GradientDrawable n = new GradientDrawable();
-        n.setColor(normal);
-        n.setCornerRadius(dp(8));
-        if (!primary) n.setStroke(dp(1), CARD_BORDER);
-        GradientDrawable p = new GradientDrawable();
-        p.setColor(pressed);
-        p.setCornerRadius(dp(8));
-        if (!primary) p.setStroke(dp(1), CARD_BORDER);
-        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
-        states.addState(new int[]{android.R.attr.state_pressed}, p);
-        states.addState(new int[0], n);
-        b.setBackground(states);
-        b.setTextColor(Color.WHITE);
-        return b;
+        activeBox = new LinearLayout(activity);
+        activeBox.setOrientation(VERTICAL);
+        activeBox.setVisibility(View.GONE);
+        TextView title = new TextView(activity);
+        title.setText("进行中订单");
+        title.setTextColor(C_TEXT);
+        title.setTextSize(14);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        activeBox.addView(title);
+        activeList = new LinearLayout(activity);
+        activeList.setOrientation(VERTICAL);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        listLp.topMargin = dp(4);
+        activeBox.addView(activeList, listLp);
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.topMargin = dp(12);
+        addView(activeBox, boxLp);
     }
 
-    private void setActionEnabled(boolean enabled)
+    private void buildFooter(MainActivity activity)
     {
-        actionBtn.setEnabled(enabled);
-        actionBtn.setAlpha(enabled ? 1f : 0.6f);
+        footer = new LinearLayout(activity);
+        footer.setOrientation(VERTICAL);
+        footer.setPadding(0, dp(14), 0, 0);
+        TextView group = new TextView(activity);
+        group.setTextColor(0xFF6B7A90);
+        group.setTextSize(11);
+        group.setLineSpacing(dp(2), 1f);
+        footer.addView(group);
+        TextView qq = new TextView(activity);
+        qq.setText("充值问题联系 QQ：1092377056");
+        qq.setTextColor(0xFF6B7A90);
+        qq.setTextSize(11);
+        qq.setPadding(0, dp(4), 0, 0);
+        footer.addView(qq);
+        addView(footer);
+        updateFooter();
     }
 
-    private LinearLayout.LayoutParams bigButtonLp(int topMargin)
+    private void updateFooter()
     {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        lp.topMargin = topMargin;
-        return lp;
+        View v = getChildAt(getChildCount() - 1);
+        if (footer == null || footer.getChildCount() == 0) return;
+        TextView group = (TextView) footer.getChildAt(0);
+        String z = client.zone();
+        if ("4".equals(z)) group.setText("boss4区 群号：1063546388");
+        else if ("5".equals(z)) group.setText("boss5区 群号：1049370543");
+        else group.setText("boss123区 群号：1081436195");
     }
 
-    // ---------- 模式切换 ----------
+    // ---------- 区服 ----------
+
+    private void switchZone(String zone)
+    {
+        if (zone.equals(client.zone())) return;
+        client.setZone(zone);
+        paintZones();
+        updateFooter();
+        me = null;
+        if (client.hasToken()) refreshAll(true);
+        else status("已切换到 " + BossSiteClient.zoneLabel(zone) + "，登录后生效", C_HINT);
+    }
+
+    private int zoneIndex(String zone)
+    {
+        for (int i = 0; i < BossSiteClient.ZONES.length; i++)
+        {
+            if (BossSiteClient.ZONES[i].equals(zone)) return i;
+        }
+        return 0;
+    }
+
+    private void paintZones()
+    {
+        if (zoneSpinner == null) return;
+        int idx = zoneIndex(client.zone());
+        if (zoneSpinner.getSelectedItemPosition() != idx)
+        {
+            boolean old = zoneInit;
+            zoneInit = false;
+            zoneSpinner.setSelection(idx);
+            zoneInit = old;
+        }
+    }
+
+    // ---------- 登录 ----------
 
     private void showIntro()
     {
@@ -484,21 +606,14 @@ public class BossSettingsPanel extends LinearLayout
         authBox.setVisibility(View.VISIBLE);
         status("");
         boolean reg = next == MODE_REGISTER;
-        if (reg && qqInput.getText().toString().trim().equals(client.qq()))
-        {
-            // 注册是新账号，不沿用已登录过的 QQ
-            qqInput.setText("");
-        }
-        qqInput.setHint(reg ? "QQ 号（用于注册新账号）" : "QQ 号（站内注册账号）");
-        codeInput.setHint(reg ? "6 位验证码" : "6 位验证码（填满自动登录）");
+        authTitle.setText(reg ? "注册新账户（" + BossSiteClient.zoneLabel(client.zone()) + "）"
+            : "账号登录（" + BossSiteClient.zoneLabel(client.zone()) + "）");
         actionBtn.setText(reg ? "注册" : "登录");
-        sendBtn.setText("发送验证码");
+        sendBtn.setText("获取验证码");
         sendBtn.setEnabled(true);
         countGen++;
         codeInput.setText("");
     }
-
-    // ---------- 注册 / 登录 ----------
 
     private void sendCode()
     {
@@ -511,25 +626,24 @@ public class BossSettingsPanel extends LinearLayout
         busy = true;
         sendBtn.setEnabled(false);
         status("正在发送验证码…", C_HINT);
-        client.sendCode(qq, mode == MODE_REGISTER ? "register" : "login",
-            new BossSiteClient.Result<String>()
+        client.sendCode(qq, new BossSiteClient.Result<String>()
+        {
+            @Override
+            public void ok(String value)
             {
-                @Override
-                public void ok(String value)
-                {
-                    busy = false;
-                    status("验证码已发送到 QQ " + qq + "，请查看", C_SUCCESS);
-                    countdown(60);
-                }
+                busy = false;
+                status("验证码已发送到 " + qq + "@qq.com 邮箱，请查看", C_OK);
+                countdown(60);
+            }
 
-                @Override
-                public void fail(String message, int code)
-                {
-                    busy = false;
-                    sendBtn.setEnabled(true);
-                    status("发送失败：" + friendly(message), C_ERR);
-                }
-            });
+            @Override
+            public void fail(String message, int code, String errorCode)
+            {
+                busy = false;
+                sendBtn.setEnabled(true);
+                status("发送失败：" + friendly(errorCode, message), C_ERR);
+            }
+        });
     }
 
     private void countdown(final int seconds)
@@ -540,10 +654,10 @@ public class BossSettingsPanel extends LinearLayout
 
     private void countdownTick(final int seconds, final int mine)
     {
-        if (mine != countGen || mode == MODE_NONE) return;
+        if (mine != countGen) return;
         if (seconds <= 0)
         {
-            sendBtn.setText("发送验证码");
+            sendBtn.setText("获取验证码");
             sendBtn.setEnabled(true);
             return;
         }
@@ -551,10 +665,11 @@ public class BossSettingsPanel extends LinearLayout
         ui.postDelayed(() -> countdownTick(seconds - 1, mine), 1000);
     }
 
-    private void submit()
+    private void login()
     {
         final String qq = qqInput.getText().toString().trim();
         final String code = codeInput.getText().toString().trim();
+        final boolean reg = mode == MODE_REGISTER;
         if (!validQq(qq))
         {
             status("请输入 5~12 位 QQ 号", C_ERR);
@@ -565,66 +680,35 @@ public class BossSettingsPanel extends LinearLayout
             status("请输入 6 位验证码", C_ERR);
             return;
         }
-        final boolean reg = mode == MODE_REGISTER;
         busy = true;
-        setActionEnabled(false);
+        actionBtn.setEnabled(false);
+        actionBtn.setAlpha(0.6f);
         status(reg ? "正在注册…" : "正在登录…", C_HINT);
-
-        BossSiteClient.Result<String> cb = new BossSiteClient.Result<String>()
+        client.login(qq, code, referralCode(), new BossSiteClient.Result<String>()
         {
             @Override
             public void ok(String token)
             {
                 busy = false;
-                setActionEnabled(true);
+                actionBtn.setEnabled(true);
+                actionBtn.setAlpha(1f);
                 client.saveSession(token, qq);
-                if (reg) client.markNewUser();
                 codeInput.setText("");
                 hideKeyboard();
-                status("");
+                status(reg ? "注册成功，正在开通当前区服…" : "", C_OK);
                 updateLoginState();
-                if (shown) refresh();
-                if (reg) showNewUserHint();
+                refreshAll(true);
             }
 
             @Override
-            public void fail(String message, int code)
+            public void fail(String message, int code, String errorCode)
             {
                 busy = false;
-                setActionEnabled(true);
-                String msg = friendly(message);
-                if (reg && ("ACCOUNT_ALREADY_REGISTERED".equals(message)
-                    || message.contains("已注册")))
-                {
-                    msg = "该 QQ 已注册，请直接登录";
-                }
-                status((reg ? "注册失败：" : "登录失败：") + msg, C_ERR);
+                actionBtn.setEnabled(true);
+                actionBtn.setAlpha(1f);
+                status((reg ? "注册失败：" : "登录失败：") + friendly(errorCode, message), C_ERR);
             }
-        };
-        if (reg) client.register(qq, code, REFERRAL_CODE, cb);
-        else client.login(qq, code, cb);
-    }
-
-    private String friendly(String msg)
-    {
-        if (msg == null) return "未知错误";
-        switch (msg)
-        {
-            case "ACCOUNT_ALREADY_REGISTERED":
-                return "该 QQ 已注册，请直接登录";
-            case "AUTH_QQ_INVALID":
-                return "QQ 号格式无效";
-            case "VERIFICATION_PURPOSE_MISMATCH":
-                return "验证码用途不匹配，请重新获取";
-            case "REFERRAL_BIND_CONFLICT":
-                return "该账号已绑定其他邀请关系";
-            case "REFERRAL_CODE_INVALID":
-                return "邀请码无效";
-            case "AFFILIATE_CAMPAIGN_INACTIVE":
-                return "注册活动暂不可用，请稍后再试";
-            default:
-                return msg;
-        }
+        });
     }
 
     private boolean validQq(String qq)
@@ -632,128 +716,136 @@ public class BossSettingsPanel extends LinearLayout
         return qq.matches("^[1-9][0-9]{4,11}$");
     }
 
-    private void updateLoginState()
+    /** 邀请码：filesDir/boss_referral.txt → assets/boss_referral.txt → 空 */
+    private String referralCode()
     {
-        boolean on = client.hasToken();
-        introBox.setVisibility(on ? View.GONE : View.VISIBLE);
-        authBox.setVisibility(View.GONE);
-        mode = MODE_NONE;
-        accountBox.setVisibility(on ? View.VISIBLE : View.GONE);
-        if (on)
+        try
         {
-            String qq = client.qq();
-            accountLabel.setText(qq.isEmpty() ? "已登录" : "已登录 QQ " + qq);
+            File f = new File(getContext().getFilesDir(), "boss_referral.txt");
+            if (f.exists())
+            {
+                byte[] b = new byte[(int) Math.min(f.length(), 256)];
+                try (FileInputStream in = new FileInputStream(f))
+                {
+                    int n = in.read(b);
+                    if (n > 0) return new String(b, 0, n, "UTF-8").trim();
+                }
+            }
         }
-        else
+        catch (Exception ignored) {}
+        try (InputStream in = getContext().getAssets().open("boss_referral.txt"))
         {
-            supplyCard.setVisibility(View.GONE);
-            balanceCard.setVisibility(View.GONE);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[256];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), "UTF-8").trim();
         }
+        catch (Exception ignored) {}
+        return "";
     }
 
-    // ---------- 数据查询（进 tab / 登录成功各一次） ----------
+    // ---------- 刷新 ----------
 
-    private void refresh()
+    private void refreshAll(boolean manual)
     {
+        if (!client.hasToken()) return;
         final int my = ++gen;
-        status("正在刷新…", C_HINT);
-        client.fetchPoints(client.token(), new BossSiteClient.Result<BossSiteClient.Balance>()
+        final String reqZone = client.zone();
+        if (manual) status("正在刷新…", C_HINT);
+        client.fetchMe(client.token(), new BossSiteClient.Result<BossSiteClient.Me>()
         {
             @Override
-            public void ok(BossSiteClient.Balance value)
+            public void ok(BossSiteClient.Me value)
             {
-                if (my != gen || !shown) return;
+                // 切区后旧请求的结果直接丢弃，避免把区服改回去
+                if (my != gen || !shown || !reqZone.equals(client.zone())) return;
+                me = value;
+                paintZones();
+                updateFooter();
+                renderMe(value);
                 if ("正在刷新…".contentEquals(status.getText())) status("");
-                balanceCard.setVisibility(View.VISIBLE);
-                balanceValue.setText(String.valueOf(value.available));
-                balanceDetail.setText("可用 " + value.available + " · 总余额 " + value.settled
-                    + " · 订单预占 " + value.held);
+                loadAvailability(my);
+                loadActiveOrders(my);
             }
 
             @Override
-            public void fail(String message, int code)
+            public void fail(String message, int code, String errorCode)
             {
                 if (my != gen || !shown) return;
                 if (code == 401)
                 {
                     client.clearSession();
+                    me = null;
                     updateLoginState();
-                    status("登录已过期，请重新登录", C_ERR);
+                    status("SESSION_REPLACED".equals(errorCode)
+                        ? "账号已在其他设备登录登录器，当前已下线" : "登录已过期，请重新登录", C_ERR);
                 }
                 else
                 {
-                    status("余额查询失败：" + message, C_ERR);
+                    status("刷新失败：" + friendly(errorCode, message), C_ERR);
                 }
-            }
-        });
-        client.fetchAvailability(new BossSiteClient.Result<BossSiteClient.Supply>()
-        {
-            @Override
-            public void ok(BossSiteClient.Supply value)
-            {
-                if (my != gen || !shown) return;
-                supplyCard.setVisibility(View.VISIBLE);
-                setSupply(value);
-            }
-
-            @Override
-            public void fail(String message, int code)
-            {
-                if (my != gen || !shown) return;
-                BossSiteClient.Supply s = new BossSiteClient.Supply();
-                s.state = "FAULT";
-                s.title = "服务暂时异常";
-                s.desc = message;
-                s.tone = "danger";
-                supplyCard.setVisibility(View.VISIBLE);
-                setSupply(s);
             }
         });
     }
 
-    private void setSupply(BossSiteClient.Supply s)
+    private void renderMe(BossSiteClient.Me m)
     {
-        lastSupply = s;
-        supplyDot.setBackground(dot(s.tone));
+        accountLabel.setText("已登录 QQ " + m.qq
+            + (m.serverName.isEmpty() ? "" : " · " + m.serverName));
 
-        boolean qty = s.showQuantity && s.remaining != null && s.total != null;
-        int p = Math.max(0, Math.min(100, s.percent));
-        int numColor = p > 30 ? CARD_TEXT : p >= 10 ? C_WARNING : C_DANGER;
+        balanceCard.setVisibility(View.VISIBLE);
+        supplyCard.setVisibility(View.VISIBLE);
+        actionRow.setVisibility(View.VISIBLE);
+        footer.setVisibility(View.VISIBLE);
 
-        if (qty)
+        balanceValue.setText(String.valueOf(m.points.available));
+
+        supplyDot.setBackground(dot(m.availability.canOrder ? "success" : "danger"));
+        supplyTitle.setText("平台余量（" + currentSlot() + "）");
+        supplyQty.setText(m.availability.statusText.isEmpty()
+            ? (m.availability.canOrder ? "可下单" : "暂不可下单")
+            : m.availability.statusText);
+
+        boolean enough = m.points.available >= m.pricing.basePrice && m.pricing.basePrice > 0;
+        boolean canOrder = m.availability.canOrder && enough && m.concurrency.active < m.concurrency.max;
+        orderBtn.setEnabled(canOrder);
+        orderBtn.setAlpha(canOrder ? 1f : 0.5f);
+        if (!enough)
         {
-            // 标题：当前时段boss号（18:00~24:00）
-            String head = "当前时段boss号";
-            String slot = "（" + currentSlot() + "）";
-            SpannableStringBuilder t = new SpannableStringBuilder(head + slot);
-            t.setSpan(new ForegroundColorSpan(CARD_MUTED), head.length(), t.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            t.setSpan(new RelativeSizeSpan(0.78f), head.length(), t.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            supplyTitle.setText(t);
-
-            // 余量 59 / 157：标签灰色，数字加粗按余量比例变色
-            String label = "余量 ";
-            String num = String.valueOf(s.remaining);
-            String tail = " / " + s.total;
-            SpannableStringBuilder q = new SpannableStringBuilder(label + num + tail);
-            int st = label.length();
-            int en = st + num.length();
-            q.setSpan(new StyleSpan(Typeface.BOLD), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            q.setSpan(new ForegroundColorSpan(numColor), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            q.setSpan(new RelativeSizeSpan(1.15f), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            supplyQty.setText(q);
-            supplyQty.setVisibility(View.VISIBLE);
+            lackHint.setVisibility(View.VISIBLE);
+            lackHint.setText("积分不足：需要 " + m.pricing.basePrice
+                + "，当前 " + m.points.available + "（可点充值）");
         }
         else
         {
-            supplyTitle.setText(s.title);
-            supplyQty.setVisibility(View.GONE);
+            lackHint.setVisibility(View.GONE);
         }
+    }
 
-        supplyTrack.setVisibility(qty ? View.VISIBLE : View.GONE);
-        if (qty)
+    private void loadAvailability(final int my)
+    {
+        final String reqZone = client.zone();
+        client.fetchPublicAvailability(reqZone, new BossSiteClient.Result<BossSiteClient.Supply>()
         {
+            @Override
+            public void ok(BossSiteClient.Supply s)
+            {
+                if (my != gen || !shown || !reqZone.equals(client.zone())) return;
+                applyAvailability(s);
+            }
+
+            @Override
+            public void fail(String message, int status, String code) {}
+        });
+    }
+
+    private void applyAvailability(BossSiteClient.Supply s)
+    {
+        if (s.showQuantity && s.total != null && s.remaining != null)
+        {
+            supplyTrack.setVisibility(View.VISIBLE);
+            int p = Math.max(0, Math.min(100, s.percent));
             LinearLayout.LayoutParams fillLp = (LinearLayout.LayoutParams) supplyFill.getLayoutParams();
             fillLp.weight = p;
             supplyFill.setLayoutParams(fillLp);
@@ -761,18 +853,233 @@ public class BossSettingsPanel extends LinearLayout
             gapLp.weight = 100 - p;
             supplyGap.setLayoutParams(gapLp);
             GradientDrawable fillBg = new GradientDrawable();
-            fillBg.setColor(p > 30 ? C_SUCCESS : p >= 10 ? C_WARNING : C_DANGER);
+            fillBg.setColor(p > 30 ? C_OK : p >= 10 ? C_WARN : C_ERR);
             fillBg.setCornerRadius(dp(3));
             supplyFill.setBackground(fillBg);
+            supplyQty.setText(s.remaining + " / " + s.total
+                + (s.desc.isEmpty() ? "" : " · " + s.desc)
+                + " · " + s.title);
         }
-
-        boolean canOrder = qty && s.remaining > 0;
-        supplyOrderBtn.setEnabled(canOrder);
-        supplyOrderBtn.setAlpha(canOrder ? 1f : 0.5f);
-        supplyOrderBtn.setClickable(true);
+        else
+        {
+            supplyTrack.setVisibility(View.GONE);
+            supplyQty.setText(s.desc.isEmpty() ? s.title : s.desc + " · " + s.title);
+        }
     }
 
-    /** 北京时间当前时段：0-8 / 8-18 / 18-24 */
+    private void loadActiveOrders(final int my)
+    {
+        client.listOrders(client.token(), 20, 0, new BossSiteClient.Result<BossSiteClient.OrderPage>()
+        {
+            @Override
+            public void ok(BossSiteClient.OrderPage value)
+            {
+                if (my != gen || !shown) return;
+                renderActive(value);
+            }
+
+            @Override
+            public void fail(String message, int status, String code) {}
+        });
+    }
+
+    private void renderActive(BossSiteClient.OrderPage page)
+    {
+        activeList.removeAllViews();
+        int n = 0;
+        for (BossSiteClient.Order o : page.items)
+        {
+            if (o.terminal) continue;
+            n++;
+            activeList.addView(activeCard(o));
+        }
+        activeBox.setVisibility(n > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private LinearLayout activeCard(BossSiteClient.Order o)
+    {
+        LinearLayout card = card(getContext(), false);
+        card.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout top = new LinearLayout(getContext());
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(getContext());
+        String dun = o.dungeonName == null || o.dungeonName.isEmpty() ? ""
+            : o.dungeonName + (o.difficulty == null || o.difficulty.isEmpty() ? "" : "-" + o.difficulty);
+        title.setText("订单 " + o.orderId + " · " + o.channel + "频 " + o.roomNo + "房"
+            + (dun.isEmpty() ? "" : " · " + dun));
+        title.setTextColor(CARD_TEXT);
+        title.setTextSize(13);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        top.addView(title, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (o.canCancel)
+        {
+            TextView cancel = new TextView(getContext());
+            cancel.setText("取消订单");
+            cancel.setTextColor(C_ERR);
+            cancel.setTextSize(12);
+            cancel.setPadding(dp(8), dp(2), 0, dp(2));
+            cancel.setOnClickListener(v -> confirmCancel(o));
+            top.addView(cancel);
+        }
+        card.addView(top);
+
+        TextView stage = new TextView(getContext());
+        stage.setText(o.stageText.isEmpty() ? o.status : o.stageText);
+        stage.setTextColor(CARD_MUTED);
+        stage.setTextSize(12);
+        stage.setPadding(0, dp(4), 0, 0);
+        card.addView(stage);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private void confirmCancel(final BossSiteClient.Order o)
+    {
+        NiceDialog.create(getContext())
+            .title("取消订单")
+            .message("确认取消订单 " + o.orderId + "？预占积分会立即释放。")
+            .positive("取消订单", () ->
+            {
+                client.cancelOrder(client.token(), o.orderId,
+                    new BossSiteClient.Result<BossSiteClient.Order>()
+                    {
+                        @Override
+                        public void ok(BossSiteClient.Order value)
+                        {
+                            toast("订单已取消");
+                            refreshAll(false);
+                        }
+
+                        @Override
+                        public void fail(String message, int status, String code)
+                        {
+                            toast("ORDER_NOT_CANCELLABLE".equals(code)
+                                ? "Boss 号已拿到房主，不能再取消" : "取消失败：" + friendly(code, message));
+                            refreshAll(false);
+                        }
+                    });
+            })
+            .negative("再等等", null)
+            .create()
+            .show();
+    }
+
+    private void openOrder()
+    {
+        if (me == null) return;
+        BossOrderDialog.show((MainActivity) getContext(), me, () -> refreshAll(false));
+    }
+
+    private void openLink(boolean recharge)
+    {
+        if (me == null) return;
+        String url = recharge ? me.links.recharge : me.links.transfer;
+        if (url == null || url.isEmpty())
+        {
+            toast(recharge ? "暂无充值链接" : "暂无转区链接");
+            return;
+        }
+        try
+        {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+        }
+        catch (Exception e)
+        {
+            toast("无法打开浏览器：" + e.getMessage());
+        }
+    }
+
+    private void updateLoginState()
+    {
+        boolean on = client.hasToken();
+        introBox.setVisibility(on ? View.GONE : (mode == MODE_NONE ? View.VISIBLE : View.GONE));
+        authBox.setVisibility(on ? View.GONE : (mode == MODE_NONE ? View.GONE : View.VISIBLE));
+        accountBox.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (on)
+        {
+            mode = MODE_NONE;
+        }
+        else
+        {
+            me = null;
+            balanceCard.setVisibility(View.GONE);
+            supplyCard.setVisibility(View.GONE);
+            actionRow.setVisibility(View.GONE);
+            activeBox.setVisibility(View.GONE);
+            footer.setVisibility(View.GONE);
+        }
+    }
+
+    // ---------- 小工具 ----------
+
+    private LinearLayout card(Context ctx, boolean attached)
+    {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD_BG);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), CARD_BORDER);
+        box.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        box.setLayoutParams(lp);
+        if (attached) addView(box);
+        return box;
+    }
+
+    private TextView bigAction(Context ctx, String text, boolean primary)
+    {
+        TextView b = new TextView(ctx);
+        b.setText(text);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setClickable(true);
+        b.setFocusable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        if (primary)
+        {
+            bg.setColor(C_ACCENT);
+            b.setTextColor(Color.WHITE);
+        }
+        else
+        {
+            bg.setColor(CARD_BTN);
+            bg.setStroke(dp(1), CARD_BORDER);
+            b.setTextColor(C_TEXT);
+        }
+        b.setBackground(bg);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams bigLp(int topMargin)
+    {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        lp.topMargin = topMargin;
+        return lp;
+    }
+
+    private GradientDrawable dot(String tone)
+    {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor("success".equals(tone) ? C_OK
+            : "warning".equals(tone) ? C_WARN : C_ERR);
+        return d;
+    }
+
     private String currentSlot()
     {
         java.util.Calendar c = java.util.Calendar.getInstance(
@@ -783,36 +1090,26 @@ public class BossSettingsPanel extends LinearLayout
         return "18:00~24:00";
     }
 
-    /** 新注册用户首次登录提示：赠送积分有 1~3 分钟延迟 */
-    private void showNewUserHint()
+    private String friendly(String errorCode, String message)
     {
-        if (!client.consumeNewUser()) return;
-        NiceDialog.create(getContext())
-            .title("注册成功")
-            .message("新账号注册成功，赠送积分有 1~3 分钟延迟，到账后会自动显示在「账户积分」里。")
-            .positive("知道了", null)
-            .create()
-            .show();
+        if (errorCode == null) errorCode = "";
+        switch (errorCode)
+        {
+            case "INVALID_QQ": return "QQ 号格式不正确";
+            case "INVALID_CODE": return "验证码错误或已过期";
+            case "RATE_LIMITED": return message.isEmpty() ? "发送过于频繁" : message;
+            case "INVALID_LAUNCHER_APP": return "登录器标识未授权";
+            case "SERVICE_UNAVAILABLE": return "服务维护中，请稍后重试";
+            case "UNAUTHORIZED": return "登录已失效，请重新登录";
+            case "SESSION_REPLACED": return "账号已在其他设备登录登录器，当前已下线";
+            default: return message == null || message.isEmpty() ? "请求失败，请稍后重试" : message;
+        }
     }
 
-    /** 立即下单：弹 Boss 战下单框 */
-    private void openOrderDialog()
+    private void status(String text)
     {
-        if (!client.hasToken()) return;
-        BossOrderDialog.show((MainActivity) getContext(), lastSupply, this::refresh);
+        status(text, C_HINT);
     }
-
-    private GradientDrawable dot(String tone)
-    {
-        GradientDrawable d = new GradientDrawable();
-        d.setShape(GradientDrawable.OVAL);
-        d.setColor("success".equals(tone) ? C_SUCCESS
-            : "warning".equals(tone) ? C_WARNING
-            : "danger".equals(tone) ? C_DANGER : C_INFO);
-        return d;
-    }
-
-    // ---------- 小工具 ----------
 
     private void status(String text, int color)
     {
@@ -821,9 +1118,9 @@ public class BossSettingsPanel extends LinearLayout
         status.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private void status(String text)
+    private void toast(String s)
     {
-        status(text, C_HINT);
+        Toast.makeText(getContext(), s, Toast.LENGTH_SHORT).show();
     }
 
     private void hideKeyboard()
