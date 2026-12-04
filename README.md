@@ -9,7 +9,7 @@
 
 <https://ddt-update.orange-trees.com/android/download/latest>
 
-- 当前版本：**1.0.4**（APK 约 57MB；不内置语音模型，首次使用语音时在 App 内下载）
+- 当前版本：**1.0.5**（APK 约 57MB；不内置语音模型，首次使用语音时在 App 内下载）
 - 版本检测 / 更新说明：<https://ddt-update.orange-trees.com/android/version>
 
 ## 电脑版（Windows）
@@ -26,7 +26,7 @@
 
 ## 当前状态（2026-12-05）
 
-- 版本 **1.0.4**（versionCode 5），发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
+- 版本 **1.0.5**（versionCode 6），发版 APK 约 **57MB**（不含 230MB 语音模型，App 内按需下载）；
 - 已发布到 Cloudflare R2，版本检测：`https://ddt-update.orange-trees.com/android/version`；
 - 主力机型：小米 24122RKC7C（Android 17，横屏 2400×1080），多开 3–4 个账号稳定；
 - 游戏画面、点击、键盘输入、聊天、BGM、Socket 登录/战斗均已跑通。
