@@ -41,6 +41,46 @@ index 235fd7e4..99be9220 100644
              None
          } else {
              Some(buffer)
+diff --git a/core/src/avm2/globals/flash/net/NetStream.as b/core/src/avm2/globals/flash/net/NetStream.as
+index 1aaa1002..33a9075b 100644
+--- a/core/src/avm2/globals/flash/net/NetStream.as
++++ b/core/src/avm2/globals/flash/net/NetStream.as
+@@ -39,9 +39,7 @@ package flash.net {
+             stub_method("flash.net.NetStream", "attachCamera");
+         }
+ 
+-        public function close() {
+-            stub_method("flash.net.NetStream", "close");
+-        }
++        public native function close();
+ 
+         [API("674")]
+         public function dispose() {
+diff --git a/core/src/avm2/globals/flash/net/net_stream.rs b/core/src/avm2/globals/flash/net/net_stream.rs
+index 5fe7126b..5763d154 100644
+--- a/core/src/avm2/globals/flash/net/net_stream.rs
++++ b/core/src/avm2/globals/flash/net/net_stream.rs
+@@ -33,6 +33,20 @@ pub fn get_bytes_total<'gc>(
+     Ok(Value::Undefined)
+ }
+ 
++pub fn close<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    this: Value<'gc>,
++    _args: FunctionArgs<'_, 'gc>,
++) -> Result<Value<'gc>, Error<'gc>> {
++    let this = this.as_object().unwrap();
++
++    if let Some(ns) = this.as_netstream() {
++        ns.close(activation.context);
++    }
++
++    Ok(Value::Undefined)
++}
++
+ pub fn play<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+     this: Value<'gc>,
 diff --git a/core/src/avm2/object/sound_object.rs b/core/src/avm2/object/sound_object.rs
 index c9f50d31..54c4e07c 100644
 --- a/core/src/avm2/object/sound_object.rs
@@ -140,6 +180,366 @@ index efde9c2d..60ba8512 100644
      /// Does this clip have a unload handler
      pub fn has_unload_handler(self) -> bool {
          self.clip_actions()
+diff --git a/core/src/loader.rs b/core/src/loader.rs
+index 4abb8398..9fd4783a 100644
+--- a/core/src/loader.rs
++++ b/core/src/loader.rs
+@@ -1548,6 +1548,7 @@ pub fn load_netstream<'gc>(
+     uc: &UpdateContext<'gc>,
+     stream: NetStream<'gc>,
+     request: Request,
++    generation: u64,
+ ) -> OwnedFuture<(), Error> {
+     let player = uc.player_handle();
+     let stream = NetStreamHandle::stash(uc, stream);
+@@ -1560,6 +1561,9 @@ pub fn load_netstream<'gc>(
+ 
+                 player.lock().unwrap().update(|uc| -> Result<(), Error> {
+                     let stream = stream.fetch(uc);
++                    if stream.load_generation() != generation {
++                        return Ok(());
++                    }
+                     if let Ok(Some(len)) = expected_length {
+                         stream.set_expected_length(len as usize);
+                     }
+@@ -1570,8 +1574,15 @@ pub fn load_netstream<'gc>(
+                 loop {
+                     let chunk = response.next_chunk().await;
+                     let is_end = matches!(chunk, Ok(None));
++                    let mut stale = false;
+                     player.lock().unwrap().update(|uc| -> Result<(), Error> {
+                         let stream = stream.fetch(uc);
++                        // 这路加载已被新的 play/close 取代：丢弃剩余数据，
++                        // 绝不能追加进新流的缓冲区（否则会先播旧 BGM）
++                        if stream.load_generation() != generation {
++                            stale = true;
++                            return Ok(());
++                        }
+ 
+                         match chunk {
+                             Ok(Some(mut data)) => stream.load_buffer(uc, &mut data),
+@@ -1581,7 +1592,7 @@ pub fn load_netstream<'gc>(
+                         Ok(())
+                     })?;
+ 
+-                    if is_end {
++                    if is_end || stale {
+                         break;
+                     }
+                 }
+@@ -1597,8 +1608,9 @@ pub fn load_netstream<'gc>(
+ 
+                 player.lock().unwrap().update(|uc| {
+                     let stream = stream.fetch(uc);
+-
+-                    stream.report_error(response.error);
++                    if stream.load_generation() == generation {
++                        stream.report_error(response.error);
++                    }
+                     Ok(())
+                 })
+             }
+diff --git a/core/src/streams.rs b/core/src/streams.rs
+index 44a8988f..4269ffd0 100644
+--- a/core/src/streams.rs
++++ b/core/src/streams.rs
+@@ -277,6 +277,13 @@ pub struct NetStreamData<'gc> {
+ 
+     /// True if the stream should play when ticked.
+     playing: Cell<bool>,
++
++    /// Incremented every time the stream source is reset (play/close/seek).
++    /// A loader future captures this value and stops appending data if it no
++    /// longer matches, so a superseded load (e.g. the game calls
++    /// `play(hallBgm)` then immediately `play(battleBgm)` on the same stream)
++    /// cannot contaminate the new stream's buffer.
++    load_generation: Cell<u64>,
+ }
+ 
+ impl Default for NetStreamSource {
+@@ -321,6 +328,7 @@ impl<'gc> NetStream<'gc> {
+                 url: RefCell::new(None),
+                 attached_to: Lock::new(None),
+                 playing: Cell::new(false),
++                load_generation: Cell::new(0),
+             },
+         ))
+     }
+@@ -355,6 +363,11 @@ impl<'gc> NetStream<'gc> {
+     /// Externally visible AVM state must not be reinitialized here - i.e. the
+     /// AS3 `client` doesn't go away because you played a new video file.
+     fn reset_buffer(self, context: &mut UpdateContext<'gc>) {
++        // 让上一路还在下载的 loader 失效：否则它会把旧 FLV 的字节追加进新流的缓冲区，
++        // 造成“先播旧 BGM、过一会儿才播新 BGM”（游戏常见 play(A) 紧接 play(B)）。
++        self.0
++            .load_generation
++            .set(self.0.load_generation.get().wrapping_add(1));
+         if let Some(instance) = self.source().sound_instance.get() {
+             // We stop the sound twice because sounds may have either been
+             // played through the audio manager or through the backend directly
+@@ -585,11 +598,32 @@ impl<'gc> NetStream<'gc> {
+         }
+     }
+ 
++    /// Stop playback and release the current stream's buffered data and audio.
++    ///
++    /// This implements Flash's `NetStream.close()`: playback stops immediately
++    /// and the associated sound stream is removed from the mixer. Ruffle 0.8
++    /// used to stub this out, which meant scene BGM loaded as an FLV
++    /// (`NetStream.play`) kept playing after the game called `close()` on a
++    /// scene change (e.g. hall music continuing into a battle).
++    /// The object stays reusable: a later `play()` starts a fresh stream.
++    pub fn close(self, context: &mut UpdateContext<'gc>) {
++        self.reset_buffer(context);
++        self.0.playing.set(false);
++        self.0.url.replace(None);
++        StreamManager::deactivate(context, self);
++    }
++
+     /// Start playing media from this NetStream.
+     ///
+     /// If `name` is specified, this will also trigger streaming download of
+     /// the given resource. Otherwise, the stream will play whatever data is
+     /// available in the buffer.
++    /// Generation of the current stream source; used by in-flight loaders to
++    /// detect that they were superseded by a newer `play`/`close`.
++    pub fn load_generation(self) -> u64 {
++        self.0.load_generation.get()
++    }
++
+     pub fn play(self, context: &mut UpdateContext<'gc>, name: Option<AvmString<'gc>>) {
+         if let Some(name) = name {
+             let request = if let Ok(stream_url) = Url::parse(context.root_swf.url())
+@@ -603,7 +637,9 @@ impl<'gc> NetStream<'gc> {
+             self.source().preload_offset.set(0);
+             self.reset_buffer(context);
+ 
+-            let future = crate::loader::load_netstream(context, self, request);
++            let generation = self.0.load_generation.get();
++            let future =
++                crate::loader::load_netstream(context, self, request, generation);
+ 
+             context.navigator.spawn_future(future);
+         }
+diff --git a/render/wgpu/shaders/blend/alpha_clear.wgsl b/render/wgpu/shaders/blend/alpha_clear.wgsl
+new file mode 100644
+index 00000000..50d24c45
+--- /dev/null
++++ b/render/wgpu/shaders/blend/alpha_clear.wgsl
+@@ -0,0 +1,33 @@
++// NOTE: The `common.wgsl` source is prepended to this before compilation.
++
++struct VertexOutput {
++    @builtin(position) position: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++};
++
++@group(2) @binding(0) var parent_texture: texture_2d<f32>;
++@group(2) @binding(1) var current_texture: texture_2d<f32>;
++@group(2) @binding(2) var texture_sampler: sampler;
++
++@vertex
++fn main_vertex(in: common__VertexInput) -> VertexOutput {
++    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
++    let uv = vec2<f32>(in.position.xy);
++    return VertexOutput(pos, uv);
++}
++
++@fragment
++fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
++    // dst is the parent pixel we're blending onto
++    var dst: vec4<f32> = textureSample(parent_texture, texture_sampler, in.uv);
++    // src is the pixel that we want to apply
++    var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
++
++    // Unlike `alpha.wgsl`, we *don't* discard when the source is transparent.
++    // Flash applies the Alpha blend to the whole area covered by the source
++    // draw (e.g. a Bitmap's rectangle), so fully transparent source pixels
++    // still clear the destination to transparent. This is used when the
++    // caller knows the bounds of the source draw and scissors the pass to
++    // them, so uncovered pixels outside of the scissor keep the destination.
++    return vec4<f32>(dst.rgb * src.a, src.a * dst.a);
++}
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 0e6995e2..fbbf843c 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -591,6 +591,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                         .scope("Draw to CAB", &mut self.active_frame.command_encoder),
+                     LayerRef::None,
+                     &mut self.offscreen_texture_pool,
++                    None,
+                 );
+             } else {
+                 let mut scope = self
+@@ -618,6 +619,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                     &mut scope.scope("Draw to CAB"),
+                     LayerRef::None,
+                     &mut self.offscreen_texture_pool,
++                    None,
+                 );
+                 for filter in entry.filters {
+                     target = self.descriptors.filters.apply(
+@@ -662,6 +664,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             commands,
+             LayerRef::None,
+             &mut self.texture_pool,
++            None,
+         );
+         self.profiler
+             .resolve_queries(&mut self.active_frame.command_encoder);
+@@ -836,6 +839,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             commands,
+             LayerRef::Current,
+             &mut self.offscreen_texture_pool,
++            Some(bounds),
+         );
+ 
+         self.active_frame.maybe_flush(&self.descriptors);
+diff --git a/render/wgpu/src/blend.rs b/render/wgpu/src/blend.rs
+index 5981f13a..bb2d8398 100644
+--- a/render/wgpu/src/blend.rs
++++ b/render/wgpu/src/blend.rs
+@@ -11,6 +11,10 @@ pub enum ComplexBlend {
+     Difference, // Can't be trivial, relies on abs operation
+     Invert,     // May be trivial using a constant? Hard because it's without premultiplied alpha
+     Alpha,      // Can't be trivial, requires layer tracking
++    /// Alpha blend that does not discard fully-transparent source pixels.
++    /// Only used when the source draw bounds are known so the pass can be
++    /// scissored to them (see `Surface::draw_commands`'s `blend_clip`).
++    AlphaClear,
+     Erase,      // Can't be trivial, requires layer tracking
+     Overlay,    // Can't be trivial, big math expression
+     HardLight,  // Can't be trivial, big math expression
+diff --git a/render/wgpu/src/shaders.rs b/render/wgpu/src/shaders.rs
+index cfcdda97..a164bcf8 100644
+--- a/render/wgpu/src/shaders.rs
++++ b/render/wgpu/src/shaders.rs
+@@ -90,6 +90,7 @@ impl Shaders {
+             ComplexBlend::Difference => make_shader(device, "blend/difference.wgsl", include_str!("../shaders/blend/difference.wgsl"), max_transforms),
+             ComplexBlend::Invert => make_shader(device, "blend/invert.wgsl", include_str!("../shaders/blend/invert.wgsl"), max_transforms),
+             ComplexBlend::Alpha => make_shader(device, "blend/alpha.wgsl", include_str!("../shaders/blend/alpha.wgsl"), max_transforms),
++            ComplexBlend::AlphaClear => make_shader(device, "blend/alpha_clear.wgsl", include_str!("../shaders/blend/alpha_clear.wgsl"), max_transforms),
+             ComplexBlend::Erase => make_shader(device, "blend/erase.wgsl", include_str!("../shaders/blend/erase.wgsl"), max_transforms),
+             ComplexBlend::Overlay => make_shader(device, "blend/overlay.wgsl", include_str!("../shaders/blend/overlay.wgsl"), max_transforms),
+             ComplexBlend::HardLight => make_shader(device, "blend/hardlight.wgsl", include_str!("../shaders/blend/hardlight.wgsl"), max_transforms),
+diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
+index 7d40e07a..ffe10e16 100644
+--- a/render/wgpu/src/surface.rs
++++ b/render/wgpu/src/surface.rs
+@@ -18,6 +18,7 @@ use crate::utils::supported_sample_count;
+ use crate::{Descriptors, Pipelines};
+ use chunk::{Chunk, CommandRenderer};
+ use ruffle_render::commands::CommandList;
++use ruffle_render::bitmap::PixelRegion;
+ use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
+ use ruffle_render::quality::StageQuality;
+ use std::sync::Arc;
+@@ -80,6 +81,7 @@ impl Surface {
+         commands: CommandList,
+         layer: LayerRef<'encoder>,
+         texture_pool: &'global mut TexturePool,
++        blend_clip: Option<PixelRegion>,
+     ) {
+         let target = self.draw_commands(
+             render_target_mode,
+@@ -91,6 +93,7 @@ impl Surface {
+             draw_encoder,
+             layer,
+             texture_pool,
++            blend_clip,
+         );
+ 
+         run_copy_pipeline(
+@@ -116,6 +119,7 @@ impl Surface {
+         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+         nearest_layer: LayerRef<'encoder>,
+         texture_pool: &'encoder mut TexturePool,
++        blend_clip: Option<PixelRegion>,
+     ) -> CommandTarget {
+         let target = CommandTarget::new(
+             descriptors,
+@@ -231,13 +235,31 @@ impl Surface {
+                     blend_mode: ChunkBlendMode::Complex(blend_mode),
+                     needs_stencil,
+                 } => {
++                    // When we know the bounds of the source draw (e.g. an
++                    // offscreen `BitmapData.draw`), Flash applies the Alpha
++                    // blend to the whole covered area, so fully transparent
++                    // source pixels also clear the destination. Use the
++                    // non-discarding shader variant and scissor the pass to
++                    // the source bounds, instead of leaving those pixels
++                    // untouched. Erase is unaffected by the difference, but
++                    // scissoring it also saves fill rate.
++                    let scissor = match blend_mode {
++                        ComplexBlend::Alpha => blend_clip,
++                        ComplexBlend::Erase => blend_clip,
++                        _ => None,
++                    };
++                    let blend_mode = match (blend_mode, scissor) {
++                        (ComplexBlend::Alpha, Some(_)) => ComplexBlend::AlphaClear,
++                        (blend_mode, _) => blend_mode,
++                    };
+                     let parent = match blend_mode {
+-                        ComplexBlend::Alpha | ComplexBlend::Erase => {
++                        ComplexBlend::Alpha | ComplexBlend::AlphaClear | ComplexBlend::Erase => {
+                             match nearest_layer {
+                                 LayerRef::None => {
+                                     // An Alpha or Erase with no Layer above it should be ignored
+                                     continue;
+                                 }
++
+                                 LayerRef::Current => &target,
+                                 LayerRef::Parent(layer) => layer,
+                             }
+@@ -307,6 +329,19 @@ impl Surface {
+                         });
+                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
+ 
++                    if let Some(region) = scissor {
++                        let mut region = region;
++                        region.clamp(target.width(), target.height());
++                        if region.width() > 0 && region.height() > 0 {
++                            render_pass.set_scissor_rect(
++                                region.x_min,
++                                region.y_min,
++                                region.width(),
++                                region.height(),
++                            );
++                        }
++                    }
++
+                     if needs_stencil {
+                         mask_state.apply_stencil_reference(&mut render_pass);
+                         render_pass.set_pipeline(
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index 334384e5..4352732b 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -230,6 +230,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+             self.draw_encoder,
+             target_layer,
+             self.texture_pool,
++            None,
+         );
+         target.ensure_cleared(self.draw_encoder);
+ 
+@@ -569,6 +570,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+             self.draw_encoder,
+             LayerRef::None,
+             self.texture_pool,
++            None,
+         );
+         maskee.ensure_cleared(self.draw_encoder);
+         let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+@@ -584,6 +586,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+             self.draw_encoder,
+             LayerRef::None,
+             self.texture_pool,
++            None,
+         );
+         mask.ensure_cleared(self.draw_encoder);
+         let mask = mask.take_color_texture();
 diff --git a/web/packages/core/src/internal/player/inner.tsx b/web/packages/core/src/internal/player/inner.tsx
 index ceaf4749..c42b1091 100644
 --- a/web/packages/core/src/internal/player/inner.tsx
