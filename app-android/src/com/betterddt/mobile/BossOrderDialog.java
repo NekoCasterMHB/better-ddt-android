@@ -53,7 +53,7 @@ public class BossOrderDialog
 
     private final Activity activity;
     private final BossSiteClient client;
-    private final BossSiteClient.Me me;
+    private BossSiteClient.Me me;
     private final Runnable onChanged;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -69,6 +69,9 @@ public class BossOrderDialog
     private EditText passwordInput;
     private TextView submitBtn;
     private TextView status;
+    private TextView modeInfo;
+    private boolean consignmentMode;
+    private long consignmentPrice;
 
     private boolean busy;
     private BossSiteClient.Order activeOrder;
@@ -82,6 +85,21 @@ public class BossOrderDialog
         this.me = me;
         this.onChanged = onChanged;
         this.client = new BossSiteClient(activity);
+        applyModeFromMe();
+    }
+
+    /** 平台不可下单、第三方可下单且价格有效时走代售。 */
+    private static boolean isConsignment(BossSiteClient.Me m)
+    {
+        return m != null && !m.availability.canOrder
+            && m.consignment.canOrder && m.consignment.lowestPrice > 0;
+    }
+
+    private void applyModeFromMe()
+    {
+        consignmentMode = isConsignment(me);
+        consignmentPrice = consignmentMode
+            ? me.consignment.lowestPrice : (me == null ? 0 : me.pricing.basePrice);
     }
 
     public static void show(Activity activity, BossSiteClient.Me me, Runnable onChanged)
@@ -97,6 +115,7 @@ public class BossOrderDialog
         holder.dialog.setOnDismissListener(d -> holder.stopPolling());
         holder.dialog.show();
         holder.updateTitle();
+        holder.renderMode();
         holder.renderPrice();
     }
 
@@ -108,6 +127,11 @@ public class BossOrderDialog
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(4), dp(2), dp(4), dp(2));
+
+        modeInfo = new TextView(activity);
+        modeInfo.setTextSize(12);
+        modeInfo.setLineSpacing(dp(2), 1f);
+        form.addView(modeInfo);
 
         LinearLayout costRow = new LinearLayout(activity);
         costRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -296,29 +320,76 @@ public class BossOrderDialog
     {
         if (builder == null) return;
         String zone = BossSiteClient.zoneLabel(me == null ? client.zone() : me.zone);
-        long bal = me == null ? 0 : me.points.available;
-        String state = "";
-        if (me != null)
+        long bal = me == null ? 0
+            : (consignmentMode ? me.points.paidAvailable : me.points.available);
+        String state;
+        if (consignmentMode)
         {
-            state = me.availability.canOrder ? "无需排队"
-                : (me.availability.statusText.isEmpty() ? "暂不可下单" : me.availability.statusText);
+            state = "平台售罄";
         }
-        builder.titleText("Boss 战下单（" + zone + " · 积分 " + bal
+        else if (me != null && me.availability.canOrder)
+        {
+            state = "无需排队";
+        }
+        else
+        {
+            state = me == null || me.availability.statusText.isEmpty()
+                ? "暂不可下单" : me.availability.statusText;
+        }
+        builder.titleText("Boss 战下单（" + zone + " · "
+            + (consignmentMode ? "付费积分 " : "积分 ") + bal
             + (state.isEmpty() ? "" : " · " + state) + "）");
+    }
+
+    /** 平台单 / 代售单的价格说明。 */
+    private void renderMode()
+    {
+        if (modeInfo == null) return;
+        if (consignmentMode)
+        {
+            modeInfo.setText("代售履约：当前每单 " + consignmentPrice + " 积分\n"
+                + "仅限充值/寄售付费积分，当前付费积分 "
+                + (me == null ? 0 : me.points.paidAvailable));
+            modeInfo.setTextColor(C_WARN);
+            modeInfo.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        else
+        {
+            long base = me == null ? 0 : me.pricing.basePrice;
+            long est = me == null ? base : me.pricing.estimatedPrice;
+            modeInfo.setText("平台第一方：预估实扣 " + est + " 分（按 " + base + " 分预占）");
+            modeInfo.setTextColor(C_HINT);
+            modeInfo.setTypeface(Typeface.DEFAULT);
+        }
+        if (activeOrder == null)
+        {
+            submitBtn.setText(consignmentMode ? "确认付费积分下单" : "确认下单");
+        }
+    }
+
+    /** 询价/切回平台后刷新整个弹窗。 */
+    private void applyMe(BossSiteClient.Me m)
+    {
+        me = m;
+        applyModeFromMe();
+        updateTitle();
+        renderMode();
+        renderPrice();
     }
 
     private void renderPrice()
     {
-        long base = me == null ? 0 : me.pricing.basePrice;
+        long price = consignmentMode ? consignmentPrice
+            : (me == null ? 0 : me.pricing.basePrice);
         long est = me == null ? 0 : me.pricing.estimatedPrice;
-        if (base <= 0)
+        if (price <= 0)
         {
             costValue.setText("—");
             return;
         }
-        String num = String.valueOf(base);
-        String tail = " 积分";
-        if (est > 0 && est != base) tail += "（预估实扣 " + est + "）";
+        String num = String.valueOf(price);
+        String tail = consignmentMode ? " 积分/单" : " 积分";
+        if (!consignmentMode && est > 0 && est != price) tail += "（预估实扣 " + est + "）";
         SpannableStringBuilder sb = new SpannableStringBuilder(num + tail);
         sb.setSpan(new ForegroundColorSpan(C_ACCENT), 0, num.length(),
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -348,22 +419,47 @@ public class BossOrderDialog
             setStatus("请输入正确的房间号", C_ERR);
             return;
         }
-        if (me != null && me.points.available < me.pricing.basePrice)
+        if (consignmentMode)
         {
-            setStatus("可用积分不足，请先在官网充值或从其他区转入", C_ERR);
+            if (consignmentPrice <= 0)
+            {
+                setStatus("代售价格无效，请关闭后重新打开", C_ERR);
+                return;
+            }
+            if (me != null && me.points.paidAvailable < consignmentPrice)
+            {
+                setStatus("付费积分不足：代售需要 " + consignmentPrice
+                    + "，当前付费 " + me.points.paidAvailable, C_ERR);
+                offerTopUp("付费积分不足",
+                    "代售单只能使用充值/寄售付费积分。\n当前付费积分 "
+                        + me.points.paidAvailable + "，当前每单 " + consignmentPrice
+                        + " 积分。\n可以去官网充值，或从其他区 0 手续费转入。");
+                return;
+            }
+        }
+        else if (me != null && me.points.available < me.pricing.basePrice)
+        {
+            setStatus("可用积分不足，请先充值或从其他区转入", C_ERR);
+            offerTopUp("可用积分不足",
+                "平台下单需要 " + me.pricing.basePrice + " 分（当前可用 "
+                    + me.points.available + "）。\n可以去官网充值，或从其他区 0 手续费转入。");
             return;
         }
         final String password = passwordCheck.isChecked()
             ? passwordInput.getText().toString().trim() : "";
 
+        String priceLine = consignmentMode
+            ? "代售单价 " + consignmentPrice + " 积分/单，仅扣除付费积分。"
+            : "基础价 " + (me == null ? "-" : me.pricing.basePrice)
+                + " 积分（预估实扣 " + (me == null ? "-" : me.pricing.estimatedPrice) + "）。";
         NiceDialog.create(activity)
-            .title("确认下单")
+            .title(consignmentMode ? "确认付费积分下单" : "确认下单")
             .message("将下单到 " + BossSiteClient.zoneLabel(client.zone())
                 + " · " + channel + " 频 " + room + " 房"
                 + (password.isEmpty() ? "" : "（含密码）") + "。\n"
-                + "基础价 " + (me == null ? "-" : me.pricing.basePrice)
-                + " 积分，取消或失败会全额释放预占。确认继续？")
-            .positive("确认下单", () -> submit(channel, room, password))
+                + priceLine + "\n取消或失败会全额释放预占。确认继续？")
+            .positive(consignmentMode ? "确认付费积分下单" : "确认下单",
+                () -> submit(channel, room, password))
             .negative("取消", null)
             .create()
             .show();
@@ -371,7 +467,9 @@ public class BossOrderDialog
 
     private void submit(final int channel, final int room, final String password)
     {
-        String fpr = client.zone() + "|" + channel + "|" + room + "|" + password;
+        // 幂等键：同一区服+频道+房间+密码+履约模式+价格才复用 request_id
+        String fpr = client.zone() + "|" + channel + "|" + room + "|" + password
+            + "|" + (consignmentMode ? "c" + consignmentPrice : "p");
         if (!fpr.equals(requestFingerprint))
         {
             requestFingerprint = fpr;
@@ -384,8 +482,9 @@ public class BossOrderDialog
 
         busy = true;
         submitBtn.setAlpha(0.6f);
-        setStatus("正在提交订单…", C_HINT);
+        setStatus(consignmentMode ? "正在提交代售单…" : "正在提交订单…", C_HINT);
         client.createOrder(client.token(), channel, room, password, requestId,
+            consignmentMode ? "consignment" : null, consignmentPrice,
             new BossSiteClient.Result<BossSiteClient.Order>()
             {
                 @Override
@@ -393,9 +492,14 @@ public class BossOrderDialog
                 {
                     busy = false;
                     submitBtn.setAlpha(1f);
+                    // 下单成功后换新幂等键，避免同房间下一单复用旧 request_id
+                    requestFingerprint = "";
+                    requestId = "";
                     activeOrder = value;
                     applyActive(value);
-                    Toast.makeText(activity, "已下单，Boss 号正在前往房间", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity,
+                        consignmentMode ? "代售订单已受理，等待 Boss 号进房" : "已下单，Boss 号正在前往房间",
+                        Toast.LENGTH_SHORT).show();
                     if (onChanged != null) onChanged.run();
                     startPolling();
                 }
@@ -407,7 +511,161 @@ public class BossOrderDialog
                     submitBtn.setAlpha(1f);
                     setStatus("下单失败：" + friendly(code, message), C_ERR);
                 }
+
+                @Override
+                public void failDetail(BossSiteClient.ApiException e)
+                {
+                    busy = false;
+                    submitBtn.setAlpha(1f);
+                    handleSubmitError(e, channel, room, password);
+                }
             });
+    }
+
+    /** 下单失败分类处理：价变二次确认 / 模式互斥 / 积分不足 / 顶号 / 超时幂等。 */
+    private void handleSubmitError(final BossSiteClient.ApiException e,
+                                   final int channel, final int room, final String password)
+    {
+        if (e.status == 401)
+        {
+            client.clearSession();
+            setStatus("SESSION_REPLACED".equals(e.code)
+                ? "账号已在其他设备登录登录器，当前已下线" : "登录已失效，请重新登录", C_ERR);
+            if (dialog != null) dialog.dismiss();
+            return;
+        }
+        if (e.status == 0)
+        {
+            // 没有收到 HTTP 响应：保留 request_id，原样重试不会重复扣费/下单
+            setStatus("下单请求超时，可原样重试", C_ERR);
+            return;
+        }
+
+        switch (e.code)
+        {
+            case "CONSIGNMENT_PRICE_CHANGED":
+            {
+                final long cur = e.currentPrice;
+                requestFingerprint = "";
+                requestId = "";
+                if (onChanged != null) onChanged.run();
+                if (cur <= 0)
+                {
+                    setStatus("代售价格已变动，请刷新后重试", C_ERR);
+                    return;
+                }
+                NiceDialog.create(activity)
+                    .title("代售价格已变动")
+                    .message("代售最低价已变为 " + cur + " 积分，是否按新价继续下单？")
+                    .positive("按新价下单", () ->
+                    {
+                        consignmentPrice = cur;
+                        renderPrice();
+                        renderMode();
+                        submit(channel, room, password);
+                    })
+                    .negative("放弃", () -> setStatus("已放弃按新价下单", C_HINT))
+                    .create()
+                    .show();
+                return;
+            }
+            case "CONSIGNMENT_FIRST_PARTY_AVAILABLE":
+                requestFingerprint = "";
+                requestId = "";
+                setStatus("平台已恢复接单，已切回平台下单模式", C_OK);
+                client.fetchMe(client.token(), new BossSiteClient.Result<BossSiteClient.Me>()
+                {
+                    @Override
+                    public void ok(BossSiteClient.Me value)
+                    {
+                        applyMe(value);
+                        if (onChanged != null) onChanged.run();
+                    }
+
+                    @Override
+                    public void fail(String message, int status, String code) {}
+                });
+                return;
+            case "INSUFFICIENT_POINTS":
+                requestFingerprint = "";
+                setStatus("积分不足：平台单需要 "
+                    + (me == null ? 0 : me.pricing.basePrice) + " 分", C_ERR);
+                offerTopUp("可用积分不足",
+                    "平台下单需要 " + (me == null ? 0 : me.pricing.basePrice)
+                        + " 分（当前可用 " + (me == null ? 0 : me.points.available)
+                        + "）。\n可以去官网充值，或从其他区 0 手续费转入。");
+                return;
+            case "CONSIGNMENT_PAID_ONLY":
+                requestFingerprint = "";
+                setStatus("代售单仅支持付费积分（活动赠金不可用）", C_ERR);
+                offerTopUp("付费积分不足",
+                    "代售单只能使用充值/寄售付费积分。\n当前付费积分 "
+                        + (me == null ? 0 : me.points.paidAvailable)
+                        + (consignmentPrice > 0 ? "，当前每单 " + consignmentPrice + " 积分。" : "。")
+                        + "\n可以去官网充值，或从其他区 0 手续费转入。");
+                return;
+            case "DUPLICATE_ROOM_ORDER":
+                requestFingerprint = "";
+                setStatus("该频道房间已有进行中的订单，请勿重复下单", C_ERR);
+                if (onChanged != null) onChanged.run();
+                return;
+            case "LAUNCHER_CONCURRENCY_EXCEEDED":
+                requestFingerprint = "";
+                setStatus(friendly(e.code, e.getMessage()), C_ERR);
+                if (onChanged != null) onChanged.run();
+                return;
+            case "BOSS_CAPACITY_EXHAUSTED":
+            case "CONSIGNMENT_FULFILLMENT_UNAVAILABLE":
+            case "CONSIGNMENT_UNAVAILABLE":
+            case "CONSIGNMENT_CLOSED":
+            case "CONSIGNMENT_SUBSCRIPTION_ENABLED":
+                requestFingerprint = "";
+                setStatus(friendly(e.code, e.getMessage()), C_ERR);
+                if (onChanged != null) onChanged.run();
+                return;
+            case "IDEMPOTENCY_CONFLICT":
+                requestFingerprint = "";
+                requestId = "";
+                setStatus(e.getMessage(), C_ERR);
+                return;
+            default:
+                requestFingerprint = "";
+                setStatus("下单失败：" + friendly(e.code, e.getMessage()), C_ERR);
+        }
+    }
+
+    /** 积分不够时的引导：去充值（App 内）/ 转积分（外链）。 */
+    private void offerTopUp(String title, String message)
+    {
+        NiceDialog.create(activity)
+            .title(title)
+            .message(message)
+            .positive("去充值", () -> BossRechargeDialog.show(activity,
+                me == null ? "" : me.qq, () -> { if (onChanged != null) onChanged.run(); }))
+            .negative("转积分", this::openTransferLink)
+            .create()
+            .show();
+    }
+
+    private void openTransferLink()
+    {
+        String url = me == null ? "" : me.links.transfer;
+        if (url == null || url.isEmpty())
+        {
+            Toast.makeText(activity, "暂无转区链接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try
+        {
+            android.content.Intent i = new android.content.Intent(
+                android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(i);
+        }
+        catch (Exception ex)
+        {
+            Toast.makeText(activity, "无法打开浏览器：" + ex.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void applyActive(BossSiteClient.Order o)
@@ -611,6 +869,14 @@ public class BossOrderDialog
             case "UNAUTHORIZED": return "登录已失效，请重新登录";
             case "SESSION_REPLACED": return "账号已在其他设备登录登录器";
             case "SERVICE_UNAVAILABLE": return "服务维护中，请稍后重试";
+            case "CONSIGNMENT_PRICE_CHANGED": return "代售价格已变动，请确认新价格";
+            case "CONSIGNMENT_FIRST_PARTY_AVAILABLE": return "平台已恢复接单，请按平台单下单";
+            case "CONSIGNMENT_PAID_ONLY": return "代售单仅支持付费积分（赠金不可用）";
+            case "CONSIGNMENT_FULFILLMENT_UNAVAILABLE": return "代售暂时无法履约，请稍后重试";
+            case "CONSIGNMENT_UNAVAILABLE": return "当前无可用的代售号";
+            case "CONSIGNMENT_CLOSED": return "代售已关闭，请等待平台放量";
+            case "CONSIGNMENT_SUBSCRIPTION_ENABLED": return "当前已切换为平台订阅，请稍后重试";
+            case "IDEMPOTENCY_CONFLICT": return "下单请求冲突，请重新提交";
             default: return message == null || message.isEmpty() ? "请求失败，请稍后重试" : message;
         }
     }

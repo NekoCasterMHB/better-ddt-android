@@ -81,13 +81,17 @@ public class BossSettingsPanel extends LinearLayout
     private TextView status;
 
     private LinearLayout balanceCard;
+    private TextView balanceLabel;
     private TextView balanceValue;
+    private TextView balanceSub;
     private TextView rechargeBtn;
 
     private LinearLayout supplyCard;
     private View supplyDot;
     private TextView supplyTitle;
     private TextView supplyQty;
+    private TextView supplyRemain;
+    private TextView consHint;
     private LinearLayout supplyTrack;
     private View supplyFill;
     private View supplyGap;
@@ -308,12 +312,10 @@ public class BossSettingsPanel extends LinearLayout
         switchBtn.setPadding(dp(8), dp(4), 0, dp(4));
         switchBtn.setOnClickListener(v ->
         {
-            client.logout(new BossSiteClient.Result<String>()
-            {
-                @Override public void ok(String value) {}
-                @Override public void fail(String message, int status, String code) {}
-            });
+            // 先在本机清 Token，再把旧 Token 交给后台吊销（网络失败不影响切号）
+            final String oldToken = client.token();
             client.clearSession();
+            if (!oldToken.isEmpty()) client.revokeToken(oldToken);
             me = null;
             codeInput.setText("");
             status("");
@@ -362,11 +364,11 @@ public class BossSettingsPanel extends LinearLayout
     {
         balanceCard = card(activity, false);
 
-        TextView label = new TextView(activity);
-        label.setText("可用积分");
-        label.setTextColor(CARD_MUTED);
-        label.setTextSize(12);
-        balanceCard.addView(label);
+        balanceLabel = new TextView(activity);
+        balanceLabel.setText("可用积分");
+        balanceLabel.setTextColor(CARD_MUTED);
+        balanceLabel.setTextSize(12);
+        balanceCard.addView(balanceLabel);
 
         balanceValue = new TextView(activity);
         balanceValue.setTextColor(CARD_TEXT);
@@ -377,6 +379,14 @@ public class BossSettingsPanel extends LinearLayout
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         valueLp.topMargin = dp(2);
         balanceCard.addView(balanceValue, valueLp);
+
+        balanceSub = new TextView(activity);
+        balanceSub.setTextColor(CARD_MUTED);
+        balanceSub.setTextSize(10);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        balanceCard.addView(balanceSub, subLp);
 
         // 把充值按钮压到卡片底部，与左侧「下单」同一水平线
         View spacer = new View(activity);
@@ -448,10 +458,35 @@ public class BossSettingsPanel extends LinearLayout
             ViewGroup.LayoutParams.MATCH_PARENT, 100f));
         supplyTrack.addView(supplyGap);
 
+        LinearLayout barRow = new LinearLayout(activity);
+        barRow.setOrientation(LinearLayout.HORIZONTAL);
+        barRow.setGravity(Gravity.CENTER_VERTICAL);
+        barRow.addView(supplyTrack, new LinearLayout.LayoutParams(0, dp(6), 1f));
+
+        supplyRemain = new TextView(activity);
+        supplyRemain.setTextColor(CARD_MUTED);
+        supplyRemain.setTextSize(11);
+        supplyRemain.setVisibility(View.GONE);
+        LinearLayout.LayoutParams remainLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        remainLp.leftMargin = dp(8);
+        barRow.addView(supplyRemain, remainLp);
+
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         barLp.topMargin = dp(8);
-        supplyCard.addView(supplyTrack, barLp);
+        supplyCard.addView(barRow, barLp);
+
+        consHint = new TextView(activity);
+        consHint.setText("付费积分下单已开启");
+        consHint.setTextColor(0xFF5B9BFF);
+        consHint.setTextSize(11);
+        consHint.setTypeface(Typeface.DEFAULT_BOLD);
+        consHint.setVisibility(View.GONE);
+        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chLp.topMargin = dp(4);
+        supplyCard.addView(consHint, chLp);
 
         orderBtn = new TextView(activity);
         orderBtn.setText("下单");
@@ -789,33 +824,117 @@ public class BossSettingsPanel extends LinearLayout
         });
     }
 
+    /** 平台不可下单、第三方可下单且价格有效时走代售。 */
+    private static boolean isConsignment(BossSiteClient.Me m)
+    {
+        return m != null && !m.availability.canOrder
+            && m.consignment.canOrder && m.consignment.lowestPrice > 0;
+    }
+
     private void renderMe(BossSiteClient.Me m)
     {
         accountLabel.setText("已登录 QQ " + m.qq
-            + (m.serverName.isEmpty() ? "" : " · " + m.serverName));
+            + (m.serverName.isEmpty() ? "" : " · " + m.serverName)
+            + (m.zoneActivated ? "" : " · 该区未开通，首次下单自动开通"));
 
         balanceCard.setVisibility(View.VISIBLE);
         supplyCard.setVisibility(View.VISIBLE);
         actionRow.setVisibility(View.VISIBLE);
         footer.setVisibility(View.VISIBLE);
 
-        balanceValue.setText(String.valueOf(m.points.available));
+        final boolean consignmentMode = isConsignment(m);
+
+        // 售罄走代售时，大数字显示真正可用于代售的付费积分
+        balanceLabel.setText(consignmentMode ? "付费积分" : "可用积分");
+        balanceValue.setText(String.valueOf(
+            consignmentMode ? m.points.paidAvailable : m.points.available));
+        balanceSub.setText(consignmentMode
+            ? "赠金 " + m.points.giftRemaining + "（不可用于第三方）"
+            : "付费积分 " + m.points.paidAvailable + " · 赠金 " + m.points.giftRemaining);
 
         supplyDot.setBackground(dot(m.availability.canOrder ? "success" : "danger"));
-        supplyTitle.setText("平台余量（" + currentSlot() + "）");
-        supplyQty.setText(m.availability.statusText.isEmpty()
-            ? (m.availability.canOrder ? "可下单" : "暂不可下单")
-            : m.availability.statusText);
+        supplyTitle.setText("平台状态（" + currentSlot() + "）");
+        String plat;
+        if (m.availability.canOrder)
+        {
+            plat = "平台：可立即接单";
+        }
+        else
+        {
+            plat = m.availability.statusText.isEmpty()
+                ? "平台：今日库存已售罄" : "平台：" + m.availability.statusText;
+        }
+        supplyQty.setText(plat);
+        supplyQty.setTextColor(m.availability.canOrder ? CARD_MUTED : C_ERR);
 
-        boolean enough = m.points.available >= m.pricing.basePrice && m.pricing.basePrice > 0;
-        boolean canOrder = m.availability.canOrder && enough && m.concurrency.active < m.concurrency.max;
-        orderBtn.setEnabled(canOrder);
-        orderBtn.setAlpha(canOrder ? 1f : 0.5f);
-        if (!enough)
+        consHint.setVisibility(consignmentMode ? View.VISIBLE : View.GONE);
+        consHint.setText(consignmentMode && !m.consignment.statusText.isEmpty()
+            ? "付费积分下单已开启 · " + m.consignment.statusText
+            : "付费积分下单已开启");
+
+        boolean concurrencyOk = m.concurrency.active < m.concurrency.max;
+        boolean enoughPlatform = m.pricing.basePrice <= 0
+            || m.points.available >= m.pricing.basePrice;
+        boolean enoughCons = m.consignment.lowestPrice > 0
+            && m.points.paidAvailable >= m.consignment.lowestPrice;
+
+        String btnText;
+        boolean ready;
+        if (consignmentMode)
+        {
+            ready = enoughCons && concurrencyOk;
+            btnText = enoughCons ? "付费积分下单" : "付费积分不足（去充值）";
+        }
+        else if (!m.availability.canOrder)
+        {
+            ready = false;
+            btnText = "暂不可下单";
+        }
+        else
+        {
+            ready = enoughPlatform && concurrencyOk;
+            btnText = enoughPlatform ? "下单" : "积分不足（去充值）";
+        }
+        // 金额不足时按钮仍可点：点击后弹「去充值 / 转积分」引导（与文档一致）
+        orderBtn.setText(btnText);
+        orderBtn.setEnabled(true);
+        orderBtn.setAlpha(ready ? 1f : 0.6f);
+
+        if (consignmentMode)
+        {
+            if (!enoughCons)
+            {
+                lackHint.setVisibility(View.VISIBLE);
+                lackHint.setText("付费积分不足：代售需要 " + m.consignment.lowestPrice
+                    + "，当前付费 " + m.points.paidAvailable + "（可点按钮充值/转积分）");
+            }
+            else if (!concurrencyOk)
+            {
+                lackHint.setVisibility(View.VISIBLE);
+                lackHint.setText("同时进行中订单已达上限（" + m.concurrency.active
+                    + "/" + m.concurrency.max + "），请等待完成");
+            }
+            else
+            {
+                lackHint.setVisibility(View.GONE);
+            }
+        }
+        else if (!m.availability.canOrder)
+        {
+            lackHint.setVisibility(View.VISIBLE);
+            lackHint.setText("平台当前不可下单，等待放量或库存恢复");
+        }
+        else if (!enoughPlatform)
         {
             lackHint.setVisibility(View.VISIBLE);
             lackHint.setText("积分不足：需要 " + m.pricing.basePrice
                 + "，当前 " + m.points.available + "（可点充值）");
+        }
+        else if (!concurrencyOk)
+        {
+            lackHint.setVisibility(View.VISIBLE);
+            lackHint.setText("同时进行中订单已达上限（" + m.concurrency.active
+                + "/" + m.concurrency.max + "），请等待完成");
         }
         else
         {
@@ -856,14 +975,14 @@ public class BossSettingsPanel extends LinearLayout
             fillBg.setColor(p > 30 ? C_OK : p >= 10 ? C_WARN : C_ERR);
             fillBg.setCornerRadius(dp(3));
             supplyFill.setBackground(fillBg);
-            supplyQty.setText(s.remaining + " / " + s.total
-                + (s.desc.isEmpty() ? "" : " · " + s.desc)
-                + " · " + s.title);
+            supplyRemain.setText(s.remaining + " / " + s.total);
+            supplyRemain.setVisibility(View.VISIBLE);
         }
         else
         {
             supplyTrack.setVisibility(View.GONE);
-            supplyQty.setText(s.desc.isEmpty() ? s.title : s.desc + " · " + s.title);
+            supplyRemain.setText(s.title);
+            supplyRemain.setVisibility(s.title.isEmpty() ? View.GONE : View.VISIBLE);
         }
     }
 
@@ -908,7 +1027,8 @@ public class BossSettingsPanel extends LinearLayout
         String dun = o.dungeonName == null || o.dungeonName.isEmpty() ? ""
             : o.dungeonName + (o.difficulty == null || o.difficulty.isEmpty() ? "" : "-" + o.difficulty);
         title.setText("订单 " + o.orderId + " · " + o.channel + "频 " + o.roomNo + "房"
-            + (dun.isEmpty() ? "" : " · " + dun));
+            + (dun.isEmpty() ? "" : " · " + dun)
+            + " · " + sourceText(o));
         title.setTextColor(CARD_TEXT);
         title.setTextSize(13);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -927,8 +1047,10 @@ public class BossSettingsPanel extends LinearLayout
 
         TextView stage = new TextView(getContext());
         stage.setText(o.stageText.isEmpty() ? o.status : o.stageText);
-        stage.setTextColor(CARD_MUTED);
+        // 可取消阶段（Boss 号已进房、等移交房主）用琥珀色加粗提醒
+        stage.setTextColor(o.canCancel ? C_WARN : CARD_MUTED);
         stage.setTextSize(12);
+        if (o.canCancel) stage.setTypeface(Typeface.DEFAULT_BOLD);
         stage.setPadding(0, dp(4), 0, 0);
         card.addView(stage);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -936,6 +1058,30 @@ public class BossSettingsPanel extends LinearLayout
         lp.topMargin = dp(6);
         card.setLayoutParams(lp);
         return card;
+    }
+
+    /** 履约来源：平台 / 代售 N分。 */
+    static String sourceText(BossSiteClient.Order o)
+    {
+        if (o != null && "consignment".equals(o.fulfillmentSource))
+        {
+            return o.consignmentPrice > 0 ? "代售 " + o.consignmentPrice + "分" : "代售";
+        }
+        return "平台";
+    }
+
+    /** 下单来源渠道：launcher/web/qq_bot/game_chat。 */
+    static String entryText(String ch)
+    {
+        if (ch == null) return "";
+        switch (ch)
+        {
+            case "launcher": return "登录器";
+            case "web": return "网页";
+            case "qq_bot": return "QQ群";
+            case "game_chat": return "游戏内";
+            default: return ch;
+        }
     }
 
     private void confirmCancel(final BossSiteClient.Order o)
@@ -971,8 +1117,108 @@ public class BossSettingsPanel extends LinearLayout
 
     private void openOrder()
     {
+        if (me == null || busy) return;
+        if (!isConsignment(me))
+        {
+            openOrderWithGate();
+            return;
+        }
+        // 代售：点击后向服务端静默询价，弹窗里展示刚查到的最新每单价格；
+        // 主界面不显示「正在查询代售价格…」，避免售罄后残留提示。
+        busy = true;
+        client.fetchMe(client.token(), new BossSiteClient.Result<BossSiteClient.Me>()
+        {
+            @Override
+            public void ok(BossSiteClient.Me value)
+            {
+                busy = false;
+                me = value;
+                renderMe(value);
+                openOrderWithGate();
+            }
+
+            @Override
+            public void fail(String message, int status, String code)
+            {
+                busy = false;
+                if (status == 401)
+                {
+                    handleAuthFail(code);
+                    return;
+                }
+                status("获取最新价格失败：" + friendly(code, message), C_ERR);
+            }
+        });
+    }
+
+    /** 下单前门禁：平台单按 available>=base_price，代售单按 paid_available>=lowest_price。 */
+    private void openOrderWithGate()
+    {
         if (me == null) return;
+        if (isConsignment(me))
+        {
+            if (me.consignment.lowestPrice <= 0)
+            {
+                status("代售暂不可下单，请刷新", C_ERR);
+                return;
+            }
+            if (me.points.paidAvailable < me.consignment.lowestPrice)
+            {
+                offerTopUp("付费积分不足",
+                    "代售单只能使用充值/寄售付费积分。\n当前付费积分 "
+                        + me.points.paidAvailable + "，当前每单 "
+                        + me.consignment.lowestPrice
+                        + " 积分。\n可以去官网充值，或从其他区 0 手续费转入。");
+                return;
+            }
+        }
+        else
+        {
+            if (!me.availability.canOrder)
+            {
+                status(me.availability.statusText.isEmpty()
+                    ? "当前平台不可下单" : me.availability.statusText, C_ERR);
+                refreshAll(false);
+                return;
+            }
+            if (me.pricing.basePrice > 0 && me.points.available < me.pricing.basePrice)
+            {
+                offerTopUp("可用积分不足",
+                    "平台下单需要 " + me.pricing.basePrice + " 分（当前可用 "
+                        + me.points.available
+                        + "）。\n可以去官网充值，或从其他区 0 手续费转入。");
+                return;
+            }
+            if (me.concurrency.active >= me.concurrency.max)
+            {
+                status("同时进行中订单已达上限，请等待完成", C_ERR);
+                return;
+            }
+        }
         BossOrderDialog.show((MainActivity) getContext(), me, () -> refreshAll(false));
+    }
+
+    /** 积分不够时的引导框：去充值（App 内）/ 转积分（外链）。 */
+    private void offerTopUp(String title, String message)
+    {
+        NiceDialog.create(getContext())
+            .title(title)
+            .message(message)
+            .positive("去充值", () -> BossRechargeDialog.show(
+                (MainActivity) getContext(), me == null ? "" : me.qq, () -> refreshAll(false)))
+            .negative("转积分", () -> openLink(false))
+            .create()
+            .show();
+    }
+
+    /** 401：清本地并回到登录态。 */
+    private void handleAuthFail(String errorCode)
+    {
+        client.clearSession();
+        me = null;
+        updateLoginState();
+        status("SESSION_REPLACED".equals(errorCode)
+            ? "账号已在其他设备登录登录器，当前已下线" : "登录已过期，请重新登录", C_ERR);
     }
 
     private void openLink(boolean recharge)

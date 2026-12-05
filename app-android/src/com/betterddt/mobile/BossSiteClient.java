@@ -45,18 +45,41 @@ public class BossSiteClient
 
         /** code 为服务端 error_code，可能为空 */
         void fail(String message, int status, String code);
+
+        /** 需要错误响应体（如 current_price）时覆盖此方法；默认转给 fail。 */
+        default void failDetail(ApiException e)
+        {
+            fail(e.getMessage(), e.status, e.code);
+        }
     }
 
     public static class ApiException extends Exception
     {
         public final int status;
         public final String code;
+        /** 原始错误响应 JSON（可能为空）。 */
+        public final String body;
+        /** 409 CONSIGNMENT_PRICE_CHANGED 返回的最新代售单价。 */
+        public final long currentPrice;
 
         ApiException(int status, String code, String message)
         {
+            this(status, code, message, null);
+        }
+
+        ApiException(int status, String code, String message, String body)
+        {
             super(message);
             this.status = status;
-            this.code = code;
+            this.code = code == null ? "" : code;
+            this.body = body;
+            long cur = 0;
+            if (body != null && !body.trim().isEmpty())
+            {
+                try { cur = new JSONObject(body).optLong("current_price", 0); }
+                catch (Exception ignored) {}
+            }
+            this.currentPrice = cur;
         }
     }
 
@@ -65,6 +88,10 @@ public class BossSiteClient
         public long settled;
         public long held;
         public long available;
+        /** 充值/寄售的付费积分（代售单只能用这部分）。 */
+        public long paidAvailable;
+        /** 活动赠金（不可用于代售）。 */
+        public long giftRemaining;
     }
 
     public static class Pricing
@@ -79,6 +106,14 @@ public class BossSiteClient
     {
         public boolean canOrder;
         public int readySlots;
+        public String statusText = "";
+    }
+
+    /** 平台售罄后的第三方（代售）行情；canOrder 且 lowestPrice>0 才可下代售单。 */
+    public static class Consignment
+    {
+        public boolean canOrder;
+        public long lowestPrice;
         public String statusText = "";
     }
 
@@ -105,6 +140,7 @@ public class BossSiteClient
         public Points points = new Points();
         public Pricing pricing = new Pricing();
         public Availability availability = new Availability();
+        public Consignment consignment = new Consignment();
         public Concurrency concurrency = new Concurrency();
         public Links links = new Links();
     }
@@ -121,6 +157,10 @@ public class BossSiteClient
         public String stage = "";
         public String stageText = "";
         public String entryChannel = "";
+        /** platform / consignment */
+        public String fulfillmentSource = "platform";
+        /** 代售单每单价格（fulfillment_source=consignment 时有值） */
+        public long consignmentPrice;
         public long heldPoints;
         public long settledPoints;
         public String dungeonName = "";
@@ -280,6 +320,17 @@ public class BossSiteClient
         });
     }
 
+    /** 吊销指定 Token（不读写本地状态，避免与重新登录竞争）。 */
+    public void revokeToken(final String token)
+    {
+        if (token == null || token.isEmpty()) return;
+        pool.execute(() ->
+        {
+            try { post("/auth/logout", token, new JSONObject()); }
+            catch (Exception ignored) {}
+        });
+    }
+
     // ---------- 账户 ----------
 
     public void fetchMe(String token, final Result<Me> cb)
@@ -300,6 +351,17 @@ public class BossSiteClient
     public void createOrder(String token, int channel, int roomNo, String password,
                             String requestId, final Result<Order> cb)
     {
+        createOrder(token, channel, roomNo, password, requestId, null, 0, cb);
+    }
+
+    /**
+     * 下单。fulfillmentMode 为 "consignment" 时必须带 expectedPrice（玩家确认的代售单价）；
+     * 平台单传 null。
+     */
+    public void createOrder(String token, int channel, int roomNo, String password,
+                            String requestId, String fulfillmentMode, long expectedPrice,
+                            final Result<Order> cb)
+    {
         final JSONObject body = new JSONObject();
         try
         {
@@ -307,6 +369,11 @@ public class BossSiteClient
             body.put("room_no", roomNo);
             body.put("room_password", password == null ? "" : password);
             body.put("request_id", requestId);
+            if ("consignment".equals(fulfillmentMode))
+            {
+                body.put("fulfillment_mode", "consignment");
+                body.put("expected_price", expectedPrice);
+            }
         }
         catch (Exception ignored) {}
         pool.execute(() ->
@@ -516,6 +583,9 @@ public class BossSiteClient
             m.points.settled = optLong(p, "settled");
             m.points.held = optLong(p, "held");
             m.points.available = optLong(p, "available");
+            m.points.paidAvailable = p.has("paid_available")
+                ? optLong(p, "paid_available") : m.points.available;
+            m.points.giftRemaining = optLong(p, "gift_remaining");
         }
         JSONObject pr = o.optJSONObject("pricing");
         if (pr != null)
@@ -531,6 +601,13 @@ public class BossSiteClient
             m.availability.canOrder = av.optBoolean("can_order", false);
             m.availability.readySlots = av.optInt("ready_slots", 0);
             m.availability.statusText = av.optString("status_text", "");
+        }
+        JSONObject cons = o.optJSONObject("consignment");
+        if (cons != null)
+        {
+            m.consignment.canOrder = cons.optBoolean("can_order", false);
+            m.consignment.lowestPrice = optLong(cons, "lowest_price");
+            m.consignment.statusText = cons.optString("status_text", "");
         }
         JSONObject cc = o.optJSONObject("concurrency");
         if (cc != null)
@@ -559,6 +636,8 @@ public class BossSiteClient
         r.stage = o.optString("stage", "");
         r.stageText = o.optString("stage_text", "");
         r.entryChannel = o.optString("entry_channel", "");
+        r.fulfillmentSource = o.optString("fulfillment_source", "platform");
+        r.consignmentPrice = optLong(o, "consignment_price");
         r.heldPoints = optLong(o, "held_points");
         r.settledPoints = optLong(o, "settled_points");
         r.dungeonName = o.optString("dungeon_name", "");
@@ -635,7 +714,7 @@ public class BossSiteClient
                 if (!m.isEmpty()) msg = m;
             }
             catch (Exception ignored) {}
-            throw new ApiException(status, code, msg);
+            throw new ApiException(status, code, msg, text);
         }
         if (contentType != null && contentType.startsWith("text/html"))
         {
@@ -664,7 +743,8 @@ public class BossSiteClient
 
     private <T> void fail(final Result<T> cb, final ApiException e)
     {
-        fail(cb, e.getMessage(), e.status, e.code);
+        if (cb == null) return;
+        ui.post(() -> cb.failDetail(e));
     }
 
     private <T> void fail(final Result<T> cb, final String msg, final int status, final String code)

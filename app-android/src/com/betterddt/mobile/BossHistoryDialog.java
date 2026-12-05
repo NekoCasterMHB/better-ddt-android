@@ -185,13 +185,42 @@ public class BossHistoryDialog
         String cost = "succeeded".equals(o.status)
             ? "实扣 " + o.settledPoints
             : (o.heldPoints > 0 ? "预占 " + o.heldPoints : "");
+        String entry = entryText(o.entryChannel);
         meta.setText("订单 " + o.orderId + (cost.isEmpty() ? "" : " · " + cost)
-            + " · " + time(o.createdAt));
+            + " · " + sourceText(o)
+            + (entry.isEmpty() ? "" : " · " + entry)
+            + " · " + time(o.createdAt)
+            + (o.failureMessage != null && !o.failureMessage.isEmpty()
+                ? "\n失败原因：" + o.failureMessage : ""));
         meta.setTextColor(C_HINT);
         meta.setTextSize(11);
         meta.setPadding(0, dp(3), 0, 0);
         card.addView(meta);
         return card;
+    }
+
+    /** 履约来源：平台 / 代售 N分。 */
+    private static String sourceText(BossSiteClient.Order o)
+    {
+        if ("consignment".equals(o.fulfillmentSource))
+        {
+            return o.consignmentPrice > 0 ? "代售 " + o.consignmentPrice + "分" : "代售";
+        }
+        return "平台";
+    }
+
+    /** 下单来源渠道：launcher/web/qq_bot/game_chat。 */
+    private static String entryText(String ch)
+    {
+        if (ch == null) return "";
+        switch (ch)
+        {
+            case "launcher": return "登录器";
+            case "web": return "网页";
+            case "qq_bot": return "QQ群";
+            case "game_chat": return "游戏内";
+            default: return ch;
+        }
     }
 
     private String statusText(BossSiteClient.Order o)
